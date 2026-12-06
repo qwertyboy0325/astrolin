@@ -1,13 +1,14 @@
 use anyhow::{bail, Context, Result};
-use astrolin::detect::{detect, DetectParams, Detection};
-use astrolin::quality::{grade, FrameQuality, GradeParams, Verdict};
-use astrolin::register::{register, Model, Registration};
-use astrolin::stack::{stack, Method, StackInput, StackParams};
 use astrolin::background::{self, BackgroundParams};
+use astrolin::detect::DetectParams;
+use astrolin::pipeline::{self, Analysis};
+use astrolin::progress::{Job, Progress, Stage};
+use astrolin::quality::{FrameQuality, GradeParams, Verdict};
+use astrolin::register::{Model, Registration};
+use astrolin::stack::{stack_with, Method, StackInput, StackParams};
 use astrolin::stretch::{stretch, Curve, Strength, StretchParams, WhiteBalance};
-use astrolin::{calib, export, fits, regfile, stats, CfaFrame};
+use astrolin::{export, fits, regfile, stats, CfaFrame};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 /// Deep-sky imaging engine, 32-bit float scene-linear end to end
@@ -184,21 +185,21 @@ struct Grading {
     min_star_fraction: f64,
 }
 
+/// Progress printer for the terminal.
+fn log_progress(p: &Progress) {
+    match (p.stage, p.item) {
+        (Stage::StackRows, _) if p.done > 0 => eprintln!("stacked rows ..{} of {}", p.done, p.total),
+        (Stage::Background | Stage::StackRows, _) => {}
+        (stage, Some(item)) => eprintln!("[{}/{}] {:?} {}", p.done, p.total, stage, item.display()),
+        (stage, None) => eprintln!("[{}/{}] {:?}", p.done, p.total, stage),
+    }
+}
+
 /// Detect stars in every file and grade the set.
-fn analyze(files: &[PathBuf], g: &Grading) -> Result<(Vec<Detection>, Vec<FrameQuality>, Vec<Verdict>)> {
+fn analyze(files: &[PathBuf], g: &Grading, job: &Job) -> Result<Analysis> {
     let dp = DetectParams { threshold: g.threshold, ..DetectParams::default() };
-    let detections = files
-        .par_iter()
-        .map(|p| {
-            let d = detect(&CfaFrame::load(p)?, &dp);
-            eprintln!("{}: {} stars", p.display(), d.candidates);
-            Ok(d)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let quality: Vec<_> = detections.iter().map(FrameQuality::from_detection).collect();
     let gp = GradeParams { max_ecc: g.max_ecc, fwhm_margin: g.fwhm_margin, min_star_fraction: g.min_star_fraction, ..GradeParams::default() };
-    let verdicts = grade(&quality, &gp);
-    Ok((detections, quality, verdicts))
+    pipeline::analyze(files, &dp, &gp, job)
 }
 
 fn print_grades(files: &[PathBuf], quality: &[FrameQuality], verdicts: &[Verdict], regs: Option<&[Option<Registration>]>) {
@@ -222,13 +223,6 @@ fn load_opt(p: &Option<PathBuf>) -> Result<Option<CfaFrame>> {
     p.as_deref().map(CfaFrame::load).transpose()
 }
 
-fn loader(files: &[PathBuf]) -> impl Iterator<Item = Result<CfaFrame>> + '_ {
-    files.iter().enumerate().map(move |(i, p)| {
-        eprintln!("[{}/{}] {}", i + 1, files.len(), p.display());
-        CfaFrame::load(p)
-    })
-}
-
 fn print_stats(path: &Path, f: &CfaFrame, stride: usize) {
     println!("{}  ({}x{} {})", path.display(), f.width, f.height, f.pattern_name());
     println!("  site        median sig(MAD)   sig_lo   sig_hi   neg%  corner/center        min        max");
@@ -241,6 +235,7 @@ fn print_stats(path: &Path, f: &CfaFrame, stride: usize) {
 }
 
 fn main() -> Result<()> {
+    let job = Job::new().on_progress(&log_progress);
     match Cli::parse().cmd {
         Cmd::Info { files } => {
             for p in &files {
@@ -253,13 +248,13 @@ fn main() -> Result<()> {
             }
         }
         Cmd::MasterBias { output, files } => {
-            let m = calib::master_bias(loader(&files))?;
+            let m = pipeline::master_bias(&files, &job)?;
             fits::write(&output, &m)?;
             print_stats(&output, &m, 4);
         }
         Cmd::MasterFlat { output, bias, files } => {
             let bias = load_opt(&bias)?;
-            let m = calib::master_flat(loader(&files), bias.as_ref())?;
+            let m = pipeline::master_flat(&files, bias.as_ref(), &job)?;
             fits::write(&output, &m)?;
             print_stats(&output, &m, 4);
         }
@@ -269,19 +264,7 @@ fn main() -> Result<()> {
             if pedestal.is_none() {
                 eprintln!("note: no bias/dark given, subtracting the metadata black level");
             }
-            std::fs::create_dir_all(&output).with_context(|| format!("cannot create {}", output.display()))?;
-            let results: Vec<Result<PathBuf>> = files
-                .par_iter()
-                .map(|p| {
-                    let mut f = CfaFrame::load(p)?;
-                    calib::calibrate(&mut f, pedestal.as_ref(), flat.as_ref()).with_context(|| p.display().to_string())?;
-                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
-                    let out = output.join(format!("{stem}_cal.fits"));
-                    fits::write(&out, &f)?;
-                    eprintln!("{} -> {}", p.display(), out.display());
-                    Ok(out)
-                })
-                .collect();
+            let results = pipeline::calibrate(&files, &output, pedestal.as_ref(), flat.as_ref(), &job)?;
             let failed: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
             for e in &failed {
                 eprintln!("error: {e:#}");
@@ -291,52 +274,22 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Analyze { grading, files } => {
-            let (_, quality, verdicts) = analyze(&files, &grading)?;
-            print_grades(&files, &quality, &verdicts, None);
+            let a = analyze(&files, &grading, &job)?;
+            print_grades(&files, &a.quality, &a.verdicts, None);
         }
         Cmd::Register { output, reference, model, grading, files } => {
-            let (detections, quality, mut verdicts) = analyze(&files, &grading)?;
-            let reference = match reference {
-                Some(r) => {
-                    let Some(i) = files.iter().position(|f| *f == r) else { bail!("reference {} is not among the input files", r.display()) };
-                    if let Some(why) = &verdicts[i].rejected {
-                        bail!("reference {} was rejected: {why}", r.display());
-                    }
-                    i
-                }
-                None => {
-                    let best = (0..files.len()).max_by(|&a, &b| verdicts[a].weight.total_cmp(&verdicts[b].weight));
-                    match best {
-                        Some(i) if verdicts[i].rejected.is_none() => i,
-                        _ => bail!("no usable frame to register against"),
-                    }
-                }
-            };
+            let a = analyze(&files, &grading, &job)?;
+            let reference = pipeline::choose_reference(&files, &a.verdicts, reference.as_deref())?;
             eprintln!("reference: {}", files[reference].display());
             let model = match model {
                 ModelArg::Affine => Model::Affine,
                 ModelArg::Homography => Model::Homography,
             };
-            let results: Vec<Option<Result<Registration>>> = (0..files.len())
-                .into_par_iter()
-                .map(|i| verdicts[i].rejected.is_none().then(|| register(&detections[reference].stars, &detections[i].stars, model)))
-                .collect();
-            let mut regs = Vec::new();
-            for (i, r) in results.into_iter().enumerate() {
-                regs.push(match r {
-                    Some(Ok(reg)) => Some(reg),
-                    Some(Err(e)) => {
-                        verdicts[i] = Verdict { rejected: Some(format!("registration failed: {e}")), weight: 0.0 };
-                        None
-                    }
-                    None => None,
-                });
-            }
+            let entries = pipeline::register_all(&files, &a, reference, model, &job)?;
+            let quality: Vec<FrameQuality> = entries.iter().map(|e| e.quality).collect();
+            let verdicts: Vec<Verdict> = entries.iter().map(|e| e.verdict.clone()).collect();
+            let regs: Vec<Option<Registration>> = entries.iter().map(|e| e.registration.clone()).collect();
             print_grades(&files, &quality, &verdicts, Some(&regs));
-
-            let entries: Vec<regfile::Entry> = (0..files.len())
-                .map(|i| regfile::Entry { file: files[i].clone(), quality: quality[i], verdict: verdicts[i].clone(), registration: regs[i].clone() })
-                .collect();
             regfile::write(&output, &entries)?;
             eprintln!("wrote {}", output.display());
         }
@@ -353,7 +306,7 @@ fn main() -> Result<()> {
                 MethodArg::Interp => Method::Interp,
             };
             let params = StackParams { method, rejection: (!no_rejection).then_some((sigma_low, sigma_high)), memory_mb };
-            let (img, report) = stack(&inputs, &params)?;
+            let (img, report) = stack_with(&inputs, &params, &job)?;
             fits::write_rgb(&output, &img)?;
             println!("{}  ({}x{} RGB, {} frames, {} rows per strip)", output.display(), img.width, img.height, report.frames, report.rows_per_strip);
             println!("  rejected samples: {:.3}%", 100.0 * report.rejected);
@@ -370,7 +323,7 @@ fn main() -> Result<()> {
         }
         Cmd::Background { output, degree, grid, sigma, input } => {
             let mut img = fits::read_rgb(&input)?;
-            let surfaces = background::remove(&mut img, &BackgroundParams { degree, grid, sigma })?;
+            let surfaces = background::remove_with(&mut img, &BackgroundParams { degree, grid, sigma }, &job)?;
             fits::write_rgb(&output, &img)?;
             println!("{}", output.display());
             println!("  channel  sky samples  background (corners TL TR BL BR, centre)");

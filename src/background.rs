@@ -3,6 +3,7 @@
 
 use crate::fits::RgbImage;
 use crate::linalg::least_squares;
+use crate::progress::{Job, Stage};
 use crate::stats;
 use anyhow::{bail, Result};
 use rayon::prelude::*;
@@ -112,9 +113,17 @@ pub fn fit(plane: &[f32], w: usize, h: usize, p: &BackgroundParams) -> Result<Su
 
 /// Fit and subtract the background of every channel. Uncovered (exactly zero) pixels stay zero.
 pub fn remove(img: &mut RgbImage, p: &BackgroundParams) -> Result<[Surface; 3]> {
+    remove_with(img, p, &Job::default())
+}
+
+/// [`remove`] with a [`Stage::Background`] report per channel and cancellation between channels.
+/// A cancelled call leaves `img` partly corrected.
+pub fn remove_with(img: &mut RgbImage, p: &BackgroundParams, job: &Job) -> Result<[Surface; 3]> {
     let (w, h) = (img.width, img.height);
     let mut surfaces = Vec::new();
-    for plane in img.planes.iter_mut() {
+    job.report(Stage::Background, 0, 3, None);
+    for (c, plane) in img.planes.iter_mut().enumerate() {
+        job.check()?;
         let s = fit(plane, w, h, p)?;
         plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             for (x, v) in row.iter_mut().enumerate() {
@@ -124,6 +133,7 @@ pub fn remove(img: &mut RgbImage, p: &BackgroundParams) -> Result<[Surface; 3]> 
             }
         });
         surfaces.push(s);
+        job.report(Stage::Background, c + 1, 3, None);
     }
     Ok(surfaces.try_into().expect("three planes"))
 }

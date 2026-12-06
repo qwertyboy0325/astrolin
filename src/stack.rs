@@ -4,6 +4,7 @@
 //! Frames stay as CFA data until the moment they are combined, and no demosaic is ever run.
 
 use crate::fits::{FitsReader, RgbImage};
+use crate::progress::{Job, Stage};
 use crate::register::Transform;
 use crate::{stats, CfaFrame};
 use anyhow::{bail, Result};
@@ -253,6 +254,12 @@ fn fill_holes(plane: &mut [f32], covered: &[bool], w: usize, h: usize) -> usize 
 }
 
 pub fn stack(inputs: &[StackInput], params: &StackParams) -> Result<(RgbImage, StackReport)> {
+    stack_with(inputs, params, &Job::default())
+}
+
+/// [`stack`] with progress reports ([`Stage::StackLevels`] per frame, then [`Stage::StackRows`]
+/// in output rows) and cancellation, checked before each frame and each strip.
+pub fn stack_with(inputs: &[StackInput], params: &StackParams, job: &Job) -> Result<(RgbImage, StackReport)> {
     if inputs.is_empty() {
         bail!("no frames to stack");
     }
@@ -261,9 +268,11 @@ pub fn stack(inputs: &[StackInput], params: &StackParams) -> Result<(RgbImage, S
     let Some(pattern) = head.pattern else { bail!("{}: not a CFA frame", inputs[0].path.display()) };
 
     // Pass 1: per-frame sky level and noise of each colour.
+    let counter = job.counter(Stage::StackLevels, inputs.len());
     let levels: Vec<[(f32, f32); 3]> = inputs
         .par_iter()
         .map(|inp| {
+            job.check()?;
             let f = crate::fits::read(&inp.path)?;
             if (f.width, f.height, f.pattern) != (w, h, pattern) {
                 bail!("{}: size or Bayer pattern differs from the first frame", inp.path.display());
@@ -278,6 +287,7 @@ pub fn stack(inputs: &[StackInput], params: &StackParams) -> Result<(RgbImage, S
                 sum[c].1 += 1.4826 * stats::median(&mut v);
                 cnt[c] += 1.0;
             }
+            counter.tick(Some(&inp.path));
             Ok(std::array::from_fn(|c| (sum[c].0 / cnt[c], sum[c].1 / cnt[c])))
         })
         .collect::<Result<_>>()?;
@@ -299,7 +309,9 @@ pub fn stack(inputs: &[StackInput], params: &StackParams) -> Result<(RgbImage, S
     out.color_matrix = head.color_matrix;
     let (seen, kept) = (AtomicU64::new(0), AtomicU64::new(0));
     let mut y0 = 0;
+    job.report(Stage::StackRows, 0, h, None);
     while y0 < h {
+        job.check()?;
         let rows = y0..(y0 + rows_per_strip).min(h);
         let strips: Vec<Strip> = sources.par_iter().map(|s| resample(s, pattern, params.method, w, h, rows.clone())).collect::<Result<_>>()?;
 
@@ -338,7 +350,7 @@ pub fn stack(inputs: &[StackInput], params: &StackParams) -> Result<(RgbImage, S
                 kept.fetch_add(n_kept, Ordering::Relaxed);
             },
         );
-        eprintln!("stacked rows {}..{} of {h}", rows.start, rows.end);
+        job.report(Stage::StackRows, rows.end, h, None);
         y0 = rows.end;
     }
 
@@ -476,6 +488,35 @@ mod tests {
         // Undithered Bayer stacking leaves three quarters of the red channel empty.
         let (_, bayer) = stack(&inputs, &StackParams::default()).unwrap();
         assert!(bayer.holes[0] > 0.7, "{bayer:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reports_strips_and_stops_when_cancelled() {
+        use crate::progress::Progress;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+        let (_, inputs, dir) = make_set("cancel", 4, true);
+        let params = StackParams { memory_mb: 0, ..StackParams::default() };
+        let rows = Mutex::new(Vec::new());
+        let levels = AtomicU64::new(0);
+        let cancel = AtomicBool::new(false);
+        let f = |p: &Progress| match p.stage {
+            Stage::StackLevels => {
+                levels.fetch_add(1, Ordering::Relaxed);
+            }
+            Stage::StackRows => {
+                rows.lock().unwrap().push(p.done);
+                if p.done >= 16 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        };
+        let err = stack_with(&inputs, &params, &Job::new().on_progress(&f).cancel_flag(&cancel)).unwrap_err();
+        assert!(crate::pipeline::is_cancelled(&err));
+        assert_eq!(levels.into_inner(), 4);
+        assert_eq!(*rows.lock().unwrap(), vec![0, 8, 16]);
         std::fs::remove_dir_all(dir).ok();
     }
 

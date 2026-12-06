@@ -90,6 +90,18 @@ Twelve Z8-sized frames stack in about 9 s (`bayer`) or 25 s (`interp`) on 4 core
 
 White balance is a heuristic (typical star = white); there is no photometric colour calibration against a star catalogue.
 
+## Using it as a library
+
+Everything the CLI does is callable from Rust, so a GUI can sit on the same engine. The library never prints:
+long-running work takes a `progress::Job` carrying an optional progress callback and an optional cancel flag
+(`AtomicBool`), and stops at the next checkpoint with a `progress::Cancelled` error once the flag is set.
+
+- `pipeline`: the multi-file steps: `master_bias`, `master_flat`, `calibrate`, `analyze`, `choose_reference`, `register_all`.
+- `stack::stack_with`, `background::remove_with`: the single-image steps with progress and cancellation
+  (`stack` and `background::remove` remain as the plain versions).
+- Progress arrives per file (masters, calibration, detection, registration, stacking's first pass), per strip of rows
+  (stacking) and per channel (background). The callback can be called from several threads at once.
+
 ## Roadmap
 
 | | Scope | Status |

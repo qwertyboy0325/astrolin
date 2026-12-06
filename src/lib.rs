@@ -10,6 +10,8 @@ pub mod export;
 pub mod fits;
 pub mod frame;
 pub mod linalg;
+pub mod pipeline;
+pub mod progress;
 pub mod quality;
 pub mod raw;
 pub mod regfile;
