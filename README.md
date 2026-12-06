@@ -15,6 +15,7 @@ astrolin stats cal/*_cal.fits
 
 astrolin analyze  cal/*_cal.fits
 astrolin register -o registration.csv cal/*_cal.fits
+astrolin stack    -o stacked.fits registration.csv
 ```
 
 ### Calibration (Milestone 1)
@@ -45,13 +46,34 @@ astrolin register -o registration.csv cal/*_cal.fits
 To try it without real data: `cargo run --release --example synth_stars -- synth 8256 5504 4` writes Z8-sized synthetic
 frames, one of them trailed.
 
+### Stacking (Milestone 3)
+
+`stack` reads the registration CSV, takes the accepted frames with their weights and transforms, and writes a 32-bit float
+RGB FITS (three planes, linear) on the reference frame's pixel grid. No demosaic is ever run.
+
+- **Chunked**: the output is built one strip of rows at a time, reading only the rows each frame needs for that strip.
+  `--memory-mb` (default 2048) sets the sample-buffer budget, so memory does not grow with the number of frames.
+- **`--method bayer`** (default) is a Bayer drizzle with a point kernel: each output pixel takes from each frame the one
+  real sensor sample that lands on it, into that sample's colour only. Nothing is interpolated, so there is no false
+  colour and no interpolation blur. It relies on dither or drift so that every pixel eventually sees all three colours;
+  pixels that never do are filled from neighbours and reported as "holes filled".
+- **`--method interp`** interpolates bilinearly within each colour's own sensor lattice. Softer, but every frame feeds every
+  channel, so it works with undithered or few frames.
+- **Normalisation**: each frame's sky level is shifted, per colour, to the median level of the set before rejection.
+- **Rejection**: Winsorized sigma clipping (`--sigma-low`, `--sigma-high`, default 3) removes satellite and aircraft trails,
+  cosmic rays and (with dither) hot pixels. Pixels with fewer than 5 samples fall back to a sky-noise model, and a pixel
+  with a single sample cannot be checked at all.
+
+Twelve Z8-sized frames stack in about 9 s (`bayer`) or 25 s (`interp`) on 4 cores, peaking near 1.5 GB with a 1 GB budget
+(the output image itself and the per-frame statistics pass come on top of the budget).
+
 ## Roadmap
 
 | | Scope | Status |
 |---|---|---|
 | M1 | Raw CFA loading, bias/dark/flat calibration without zero-clamping | Done; not yet verified on real NEFs |
 | M2 | Star detection, FWHM / eccentricity frame grading and weights, triangle-invariant registration | Done; not yet verified on real frames |
-| M3 | Chunked Winsorized sigma-clipping stack; Bayer Drizzle or GPU | |
+| M3 | Chunked Winsorized sigma-clipping stack with Bayer drizzle | Done; not yet verified on real frames. GPU not started |
 | M4 | Background surface subtraction, colour-preserving Arcsinh / GHS stretch, 16-bit TIFF / OpenEXR export | |
 
 Ground truth: run the same frames through Siril → GraXpert → StarNet++ and compare against this engine stage by stage.
@@ -59,5 +81,5 @@ Ground truth: run the same frames through Siril → GraXpert → StarNet++ and c
 ## Development
 
 ```sh
-cargo test    # synthetic sensor data and star fields check calibration, detection, grading, registration and the CLI
+cargo test    # synthetic sensor data and star fields check calibration, detection, grading, registration, stacking and the CLI
 ```

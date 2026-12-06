@@ -47,7 +47,7 @@ fn full_calibration_pipeline() {
 }
 
 #[test]
-fn register_rejects_bad_frames_and_writes_transforms() {
+fn register_then_stack() {
     let dir = std::env::temp_dir().join(format!("astrolin_reg_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let field = StarField::new(800, 600, 150, 51);
@@ -83,5 +83,20 @@ fn register_rejects_bad_frames_and_writes_transforms() {
         let (x, y) = ((m[0] * fx + m[1] * fy + m[2]) / w, (m[3] * fx + m[4] * fy + m[5]) / w);
         assert!((x - 400.0).hypot(y - 300.0) < 0.1, "frame {i}: ({x}, {y})");
     }
+
+    // Stack straight from the CSV: the trailed frame is left out.
+    let out = dir.join("stack.fits");
+    let stdout = run(&["stack", "-o", out.to_str().unwrap(), csv_path.to_str().unwrap()]);
+    assert!(stdout.contains("5 frames"), "{stdout}");
+    let img = fits::read_rgb(&out).unwrap();
+    assert_eq!((img.width, img.height), (800, 600));
+    for plane in &img.planes {
+        let mut v = plane.clone();
+        assert!((stats::median(&mut v) - 100.0).abs() < 2.0);
+    }
+    // The brightest interior star sits where the reference frame has it.
+    let s = field.stars.iter().filter(|s| field.is_interior(s.0, s.1, 40.0)).max_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
+    let g = img.planes[1][s.1.round() as usize * 800 + s.0.round() as usize];
+    assert!(g - 100.0 > 0.6 * (s.2 / (std::f64::consts::TAU * 4.0)) as f32, "star missing from the stack: {g}");
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use astrolin::detect::{detect, DetectParams, Detection};
 use astrolin::quality::{grade, FrameQuality, GradeParams, Verdict};
 use astrolin::register::{register, Model, Registration};
-use astrolin::{calib, fits, stats, CfaFrame};
+use astrolin::stack::{stack, Method, StackInput, StackParams};
+use astrolin::{calib, fits, regfile, stats, CfaFrame};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -82,6 +83,34 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Stack the accepted frames of a registration CSV into a 32-bit float RGB FITS
+    Stack {
+        #[arg(short, long)]
+        output: PathBuf,
+        /// bayer: real sensor samples only, no interpolation (needs dither or drift).
+        /// interp: per-colour bilinear, works without dither or with few frames
+        #[arg(long, value_enum, default_value_t = MethodArg::Bayer)]
+        method: MethodArg,
+        /// Winsorized sigma-clipping thresholds
+        #[arg(long, default_value_t = 3.0)]
+        sigma_low: f32,
+        #[arg(long, default_value_t = 3.0)]
+        sigma_high: f32,
+        /// Plain weighted mean, no outlier rejection
+        #[arg(long)]
+        no_rejection: bool,
+        /// Approximate memory budget for sample buffers
+        #[arg(long, default_value_t = 2048)]
+        memory_mb: usize,
+        /// The CSV written by `register`
+        registration: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MethodArg {
+    Bayer,
+    Interp,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -138,10 +167,6 @@ fn print_grades(files: &[PathBuf], quality: &[FrameQuality], verdicts: &[Verdict
     }
     let kept = verdicts.iter().filter(|v| v.rejected.is_none()).count();
     println!("{kept} of {} frames accepted", files.len());
-}
-
-fn csv_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 fn load_opt(p: &Option<PathBuf>) -> Result<Option<CfaFrame>> {
@@ -259,27 +284,39 @@ fn main() -> Result<()> {
             }
             print_grades(&files, &quality, &verdicts, Some(&regs));
 
-            let mut csv = String::from("file,accepted,reason,weight,stars,fwhm,ecc,background,noise,matched,rms,m0,m1,m2,m3,m4,m5,m6,m7,m8\n");
-            for (i, p) in files.iter().enumerate() {
-                let (q, v) = (&quality[i], &verdicts[i]);
-                csv += &format!(
-                    "{},{},{},{:.4},{},{:.3},{:.3},{:.3},{:.3}",
-                    csv_quote(&p.display().to_string()), v.rejected.is_none(), csv_quote(v.rejected.as_deref().unwrap_or("")),
-                    v.weight, q.stars, q.fwhm, q.ecc, q.background, q.noise
-                );
-                match &regs[i] {
-                    Some(r) => {
-                        csv += &format!(",{},{:.4}", r.matched, r.rms);
-                        for m in r.transform.0 {
-                            csv += &format!(",{m:e}");
-                        }
-                    }
-                    None => csv += &",".repeat(11),
-                }
-                csv.push('\n');
-            }
-            std::fs::write(&output, csv).with_context(|| format!("cannot write {}", output.display()))?;
+            let entries: Vec<regfile::Entry> = (0..files.len())
+                .map(|i| regfile::Entry { file: files[i].clone(), quality: quality[i], verdict: verdicts[i].clone(), registration: regs[i].clone() })
+                .collect();
+            regfile::write(&output, &entries)?;
             eprintln!("wrote {}", output.display());
+        }
+        Cmd::Stack { output, method, sigma_low, sigma_high, no_rejection, memory_mb, registration } => {
+            let entries = regfile::read(&registration)?;
+            let inputs: Vec<StackInput> = entries
+                .iter()
+                .filter(|e| e.verdict.rejected.is_none())
+                .filter_map(|e| Some(StackInput { path: e.file.clone(), weight: e.verdict.weight as f32, transform: e.registration.as_ref()?.transform }))
+                .collect();
+            eprintln!("stacking {} of {} frames", inputs.len(), entries.len());
+            let method = match method {
+                MethodArg::Bayer => Method::Bayer,
+                MethodArg::Interp => Method::Interp,
+            };
+            let params = StackParams { method, rejection: (!no_rejection).then_some((sigma_low, sigma_high)), memory_mb };
+            let (img, report) = stack(&inputs, &params)?;
+            fits::write_rgb(&output, &img)?;
+            println!("{}  ({}x{} RGB, {} frames, {} rows per strip)", output.display(), img.width, img.height, report.frames, report.rows_per_strip);
+            println!("  rejected samples: {:.3}%", 100.0 * report.rejected);
+            println!("  channel     median   sig(MAD)  holes filled");
+            for (c, name) in ["R", "G", "B"].iter().enumerate() {
+                let mut v: Vec<f32> = img.planes[c].iter().step_by(7).copied().collect();
+                let med = stats::median(&mut v);
+                v.iter_mut().for_each(|x| *x = (*x - med).abs());
+                println!("  {name}       {med:>10.3} {:>10.3} {:>12.3}%", 1.4826 * stats::median(&mut v), 100.0 * report.holes[c]);
+            }
+            if report.holes.iter().any(|&h| h > 0.05) {
+                eprintln!("note: many pixels never saw every colour; the frames are barely dithered. Consider --method interp");
+            }
         }
         Cmd::Stats { stride, files } => {
             for p in &files {

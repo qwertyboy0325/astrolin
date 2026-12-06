@@ -8,7 +8,9 @@ pub mod fits;
 pub mod frame;
 pub mod quality;
 pub mod raw;
+pub mod regfile;
 pub mod register;
+pub mod stack;
 pub mod stats;
 pub mod synth;
 

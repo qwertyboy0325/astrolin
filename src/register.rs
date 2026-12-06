@@ -30,6 +30,18 @@ impl Transform {
         ((m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w)
     }
 
+    /// The inverse mapping (reference pixels to source pixels).
+    pub fn inverse(&self) -> Self {
+        let m = &self.0;
+        let c = [
+            m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+            m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+            m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3],
+        ];
+        let det = m[0] * c[0] + m[1] * c[3] + m[2] * c[6];
+        Self(c.map(|v| v / det))
+    }
+
     fn mul(&self, o: &Self) -> Self {
         let mut r = [0.0; 9];
         for i in 0..3 {
