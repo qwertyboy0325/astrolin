@@ -82,10 +82,13 @@ Twelve Z8-sized frames stack in about 9 s (`bayer`) or 25 s (`interp`) on 4 core
   - The strength is solved so the sky lands at `--target-background` (default 0.12), or set it with `--strength`.
   - `--wb stars` (default) makes the typical star neutral; `--wb none` or `--wb R,G,B` override it.
 - **Output** by extension: `.tif` (16-bit RGB), `.exr` (32-bit float) or `.fits`. Values are display-referred 0..1 with no
-  further transfer curve applied; in DaVinci Resolve treat the file as already gamma-encoded (e.g. sRGB / Rec.709 input).
+  further transfer curve applied; in DaVinci Resolve treat the file as already gamma-encoded sRGB / Rec.709.
 
-Colours are in the camera's native RGB: only white balance is applied, with no camera-to-sRGB matrix, so saturation is
-lower than a fully colour-managed result. There is no photometric colour calibration against a star catalogue.
+- **Colour**: the camera's colour matrix is read from the raw file, carried through every FITS (`CCM0..CCM8` cards) and
+  applied by `stretch` after white balance, converting the sensor's native RGB to sRGB / Rec.709 primaries. Neutral
+  colours are unaffected; saturation is restored. `--no-color-matrix` skips it. `astrolin info` shows whether a file has one.
+
+White balance is a heuristic (typical star = white); there is no photometric colour calibration against a star catalogue.
 
 ## Roadmap
 

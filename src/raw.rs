@@ -2,6 +2,7 @@
 
 use crate::CfaFrame;
 use anyhow::{anyhow, bail, Context, Result};
+use rawler::imgop::xyz::Illuminant;
 use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
 use std::path::Path;
 
@@ -55,5 +56,8 @@ pub fn load(path: &Path) -> Result<CfaFrame> {
             }
         }
     }
-    Ok(CfaFrame { width: w, height: h, data, pattern, black, white })
+    // Prefer the D65 calibration; fall back to whatever 3x3 matrix the camera profile has.
+    let xyz_to_camera = img.color_matrix.get(&Illuminant::D65).or_else(|| img.color_matrix.values().find(|m| m.len() == 9));
+    let color_matrix = xyz_to_camera.and_then(|m| <[f32; 9]>::try_from(&m[..]).ok()).and_then(|m| crate::color::camera_to_srgb(&m));
+    Ok(CfaFrame { width: w, height: h, data, pattern, black, white, color_matrix })
 }

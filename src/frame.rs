@@ -16,11 +16,13 @@ pub struct CfaFrame {
     pub black: [f32; 4],
     /// Saturation level (ADU); 0 if unknown.
     pub white: f32,
+    /// White-balanced camera RGB to linear sRGB, when the camera is known.
+    pub color_matrix: Option<[f32; 9]>,
 }
 
 impl CfaFrame {
     pub fn new(width: usize, height: usize, pattern: [u8; 4]) -> Self {
-        Self { width, height, data: vec![0.0; width * height], pattern, black: [0.0; 4], white: 0.0 }
+        Self { width, height, data: vec![0.0; width * height], pattern, black: [0.0; 4], white: 0.0, color_matrix: None }
     }
 
     /// The 2x2 CFA site (0..4) of pixel (row, col).

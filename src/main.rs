@@ -143,6 +143,9 @@ enum Cmd {
         /// Black point, in sigmas below the sky background
         #[arg(long, default_value_t = 2.8)]
         black_sigma: f32,
+        /// Keep the camera's native RGB instead of converting to sRGB primaries
+        #[arg(long)]
+        no_color_matrix: bool,
         input: PathBuf,
     },
 }
@@ -243,8 +246,9 @@ fn main() -> Result<()> {
             for p in &files {
                 let f = CfaFrame::load(p)?;
                 println!(
-                    "{}: {}x{} ({:.1} MP) {} black={:?} white={}",
-                    p.display(), f.width, f.height, (f.width * f.height) as f64 / 1e6, f.pattern_name(), f.black, f.white
+                    "{}: {}x{} ({:.1} MP) {} black={:?} white={} camera matrix: {}",
+                    p.display(), f.width, f.height, (f.width * f.height) as f64 / 1e6, f.pattern_name(), f.black, f.white,
+                    if f.color_matrix.is_some() { "yes" } else { "no" }
                 );
             }
         }
@@ -376,7 +380,7 @@ fn main() -> Result<()> {
                 println!("  {name}        {:>4}/{:<4}   {}", s.samples_used, s.samples_total, at.join("  "));
             }
         }
-        Cmd::Stretch { output, curve, ghs_b, strength, target_background, wb, black_sigma, input } => {
+        Cmd::Stretch { output, curve, ghs_b, strength, target_background, wb, black_sigma, no_color_matrix, input } => {
             let white_balance = match wb.as_str() {
                 "stars" => WhiteBalance::Stars,
                 "none" => WhiteBalance::None,
@@ -394,6 +398,7 @@ fn main() -> Result<()> {
                 strength: strength.map_or(Strength::Auto { target_background }, Strength::Manual),
                 white_balance,
                 black_sigma,
+                color_matrix: !no_color_matrix,
             };
             let mut img = fits::read_rgb(&input)?;
             let rep = stretch(&mut img, &params)?;
@@ -401,6 +406,7 @@ fn main() -> Result<()> {
             println!("{}  ({}x{})", output.display(), img.width, img.height);
             println!("  sky level R,G,B:   {:.2}, {:.2}, {:.2}", rep.sky[0], rep.sky[1], rep.sky[2]);
             println!("  white balance:     {:.3}, {:.3}, {:.3}", rep.white_balance[0], rep.white_balance[1], rep.white_balance[2]);
+            println!("  camera matrix:     {}", if rep.color_matrix { "applied (camera RGB -> sRGB primaries)" } else { "not applied" });
             println!("  white point:       {:.1}", rep.white);
             println!("  strength:          {:.4}", rep.strength);
             println!("  sky background:    {:.5} -> {:.3}", rep.background_in, rep.background_out);

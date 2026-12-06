@@ -4,6 +4,7 @@
 
 pub mod background;
 pub mod calib;
+pub mod color;
 pub mod detect;
 pub mod export;
 pub mod fits;

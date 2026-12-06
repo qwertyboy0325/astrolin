@@ -59,7 +59,10 @@ fn register_stack_and_finish() {
         .enumerate()
         .map(|(i, s)| {
             let p = dir.join(format!("light_{i}.fits"));
-            fits::write(&p, &field.render(s)).unwrap();
+            // As if decoded from a raw file: the camera matrix must survive to the final stretch.
+            let mut f = field.render(s);
+            f.color_matrix = Some([1.6, -0.4, -0.2, -0.3, 1.7, -0.4, 0.0, -0.6, 1.6]);
+            fits::write(&p, &f).unwrap();
             p.to_str().unwrap().to_owned()
         })
         .collect();
@@ -107,6 +110,8 @@ fn register_stack_and_finish() {
     let tif = dir.join("final.tif");
     let stdout = run(&["stretch", "-o", tif.to_str().unwrap(), flat.to_str().unwrap()]);
     assert!(stdout.contains("-> 0.120"), "{stdout}");
+    assert!(stdout.contains("camera matrix:     applied"), "{stdout}");
+    assert!(lin.color_matrix.is_some());
     assert_eq!(std::fs::metadata(&tif).unwrap().len(), 8 + 800 * 600 * 6 + 14 + 2 + 13 * 12 + 4);
     let exr = dir.join("final.exr");
     run(&["stretch", "-o", exr.to_str().unwrap(), "--curve", "ghs", "--ghs-b", "-0.5", "--wb", "1.2,1,1.5", flat.to_str().unwrap()]);

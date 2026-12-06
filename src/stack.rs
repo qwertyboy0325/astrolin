@@ -296,6 +296,7 @@ pub fn stack(inputs: &[StackInput], params: &StackParams) -> Result<(RgbImage, S
     let rows_per_strip = ((params.memory_mb << 20) / (inputs.len() * w * bytes_per_px)).clamp(8, h);
 
     let mut out = RgbImage::new(w, h);
+    out.color_matrix = head.color_matrix;
     let (seen, kept) = (AtomicU64::new(0), AtomicU64::new(0));
     let mut y0 = 0;
     while y0 < h {

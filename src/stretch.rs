@@ -38,11 +38,13 @@ pub struct StretchParams {
     pub white_balance: WhiteBalance,
     /// The black point sits this many sigmas below the sky background.
     pub black_sigma: f32,
+    /// Convert camera RGB to sRGB primaries when the image carries a camera matrix.
+    pub color_matrix: bool,
 }
 
 impl Default for StretchParams {
     fn default() -> Self {
-        Self { curve: Curve::Arcsinh, strength: Strength::Auto { target_background: 0.12 }, white_balance: WhiteBalance::Stars, black_sigma: 2.8 }
+        Self { curve: Curve::Arcsinh, strength: Strength::Auto { target_background: 0.12 }, white_balance: WhiteBalance::Stars, black_sigma: 2.8, color_matrix: true }
     }
 }
 
@@ -51,6 +53,8 @@ pub struct StretchReport {
     /// Sky level of each input channel.
     pub sky: [f32; 3],
     pub white_balance: [f32; 3],
+    /// Whether a camera-to-sRGB matrix was applied.
+    pub color_matrix: bool,
     /// Input value mapped to 1.0.
     pub white: f32,
     pub strength: f64,
@@ -143,9 +147,22 @@ pub fn stretch(img: &mut RgbImage, p: &StretchParams) -> Result<StretchReport> {
 
     // Sky becomes a neutral pedestal just above black; signal is white-balanced around it.
     let pedestal = p.black_sigma * sky[1].1;
-    for (c, plane) in img.planes.iter_mut().enumerate() {
-        let (level, gain) = (sky[c].0, wb[c]);
-        plane.par_iter_mut().for_each(|v| *v = if *v == 0.0 { 0.0 } else { (*v - level) * gain + pedestal });
+    // The camera matrix acts on white-balanced signal with the sky removed, so the
+    // background stays neutral and only real colour differences are amplified.
+    let matrix = img.color_matrix.take().filter(|_| p.color_matrix);
+    {
+        let levels = [sky[0].0, sky[1].0, sky[2].0];
+        let [r, g, b] = &mut img.planes;
+        (r.par_iter_mut(), g.par_iter_mut(), b.par_iter_mut()).into_par_iter().for_each(|(r, g, b)| {
+            if *r == 0.0 && *g == 0.0 && *b == 0.0 {
+                return; // not covered by any frame
+            }
+            let mut px = [(*r - levels[0]) * wb[0], (*g - levels[1]) * wb[1], (*b - levels[2]) * wb[2]];
+            if let Some(m) = &matrix {
+                px = crate::color::apply(m, px);
+            }
+            (*r, *g, *b) = (px[0] + pedestal, px[1] + pedestal, px[2] + pedestal);
+        });
     }
     let mut top: Vec<f32> = (0..img.planes[0].len()).step_by(3).map(|i| img.planes[0][i].max(img.planes[1][i]).max(img.planes[2][i])).collect();
     let white = stats::percentile(&mut top, 0.99999).max(2.0 * pedestal);
@@ -177,6 +194,7 @@ pub fn stretch(img: &mut RgbImage, p: &StretchParams) -> Result<StretchReport> {
     Ok(StretchReport {
         sky: [sky[0].0, sky[1].0, sky[2].0],
         white_balance: wb,
+        color_matrix: matrix.is_some(),
         white,
         strength,
         background_in,
@@ -258,6 +276,30 @@ mod tests {
             assert!((rpx[0] - 1.0).abs() < 1e-4, "{curve:?}: red star {rpx:?}");
             assert!((rpx[0] / rpx[1] / 2.0 - 1.0).abs() < 0.1 && (rpx[1] / rpx[2] / 2.0 - 1.0).abs() < 0.1, "{curve:?}: red star {rpx:?}");
         }
+    }
+
+    #[test]
+    fn camera_matrix_restores_saturation_without_tinting_neutrals() {
+        let m = crate::color::camera_to_srgb(&[1.1423, -0.4564, -0.1123, -0.4816, 1.2895, 0.2119, -0.021, 0.1061, 0.7282]).unwrap();
+        let run = |with: bool| {
+            let (mut img, white_star, red_star) = scene();
+            img.color_matrix = Some(m);
+            let rep = stretch(&mut img, &StretchParams { color_matrix: with, ..StretchParams::default() }).unwrap();
+            assert_eq!(rep.color_matrix, with);
+            assert!(img.color_matrix.is_none(), "the matrix must not be applied twice downstream");
+            let px = |(x, y): (usize, usize)| [0, 1, 2].map(|c| img.planes[c][y * 300 + x]);
+            let bg: Vec<f32> = img.planes.iter().map(|p| stats::median(&mut p.clone())).collect();
+            (px(white_star), px(red_star), bg)
+        };
+        let (white_off, red_off, _) = run(false);
+        let (white_on, red_on, bg) = run(true);
+        // Neutral things stay neutral: the white star and the sky background.
+        assert!((white_on[0] / white_on[1] - 1.0).abs() < 0.08 && (white_on[2] / white_on[1] - 1.0).abs() < 0.08, "{white_on:?}");
+        assert!((white_off[0] / white_off[1] - 1.0).abs() < 0.08);
+        assert!(bg.iter().all(|b| (b - 0.12).abs() < 0.02), "{bg:?}");
+        // The red star becomes more saturated.
+        assert!(red_on[0] / red_on[1] > 1.1 * red_off[0] / red_off[1], "{red_off:?} -> {red_on:?}");
+        assert!(red_on[0] / red_on[2] > 1.5 * red_off[0] / red_off[2], "{red_off:?} -> {red_on:?}");
     }
 
     #[test]

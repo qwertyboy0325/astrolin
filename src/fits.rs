@@ -44,6 +44,13 @@ fn kv(k: &str, v: impl Into<String>) -> (String, String) {
     (k.to_owned(), v.into())
 }
 
+/// The camera-to-sRGB matrix travels with the data as cards CCM0..CCM8.
+fn push_matrix(cards: &mut Vec<(String, String)>, m: &Option<[f32; 9]>) {
+    for (i, v) in m.iter().flatten().enumerate() {
+        cards.push(kv(&format!("CCM{i}"), format!("{v:.7}")));
+    }
+}
+
 pub fn write(path: &Path, f: &CfaFrame) -> Result<()> {
     let mut cards = vec![
         kv("SIMPLE", "T"),
@@ -60,6 +67,7 @@ pub fn write(path: &Path, f: &CfaFrame) -> Result<()> {
         cards.push(kv(&format!("BLKLVL{i}"), format!("{b:.4}")));
     }
     cards.push(kv("WHTLVL", format!("{:.1}", f.white)));
+    push_matrix(&mut cards, &f.color_matrix);
     write_file(path, &header_block(&cards), std::iter::once(&f.data[..]))
 }
 
@@ -69,16 +77,18 @@ pub struct RgbImage {
     pub width: usize,
     pub height: usize,
     pub planes: [Vec<f32>; 3],
+    /// White-balanced camera RGB to linear sRGB; `None` if unknown or already applied.
+    pub color_matrix: Option<[f32; 9]>,
 }
 
 impl RgbImage {
     pub fn new(width: usize, height: usize) -> Self {
-        Self { width, height, planes: std::array::from_fn(|_| vec![0.0; width * height]) }
+        Self { width, height, planes: std::array::from_fn(|_| vec![0.0; width * height]), color_matrix: None }
     }
 }
 
 pub fn write_rgb(path: &Path, img: &RgbImage) -> Result<()> {
-    let cards = [
+    let mut cards = vec![
         kv("SIMPLE", "T"),
         kv("BITPIX", "-32"),
         kv("NAXIS", "3"),
@@ -87,6 +97,7 @@ pub fn write_rgb(path: &Path, img: &RgbImage) -> Result<()> {
         kv("NAXIS3", "3"),
         kv("ROWORDER", "'TOP-DOWN'"),
     ];
+    push_matrix(&mut cards, &img.color_matrix);
     write_file(path, &header_block(&cards), img.planes.iter().map(|p| &p[..]))
 }
 
@@ -101,6 +112,7 @@ pub struct FitsReader {
     pub pattern: Option<[u8; 4]>,
     pub black: [f32; 4],
     pub white: f32,
+    pub color_matrix: Option<[f32; 9]>,
     data_offset: u64,
 }
 
@@ -111,6 +123,7 @@ impl FitsReader {
         let mut pattern = None;
         let mut black = [0f32; 4];
         let mut white = 0f32;
+        let (mut ccm, mut ccm_seen) = ([0f32; 9], 0u32);
         let mut block = [0u8; BLOCK];
         let mut data_offset = 0u64;
         'header: loop {
@@ -138,6 +151,14 @@ impl FitsReader {
                         bail!("{}: only ROWORDER=TOP-DOWN is supported", path.display())
                     }
                     "WHTLVL" => white = val.parse()?,
+                    k if k.starts_with("CCM") => {
+                        if let Ok(i) = k[3..].parse::<usize>() {
+                            if i < 9 {
+                                ccm[i] = val.parse()?;
+                                ccm_seen |= 1 << i;
+                            }
+                        }
+                    }
                     k if k.starts_with("BLKLVL") => {
                         if let Ok(i) = k[6..].parse::<usize>() {
                             if i < 4 {
@@ -152,7 +173,7 @@ impl FitsReader {
         if bitpix != -32 || !(naxis == 2 || (naxis == 3 && planes == 3)) {
             bail!("{}: only 32-bit float FITS with 2 axes or 3 colour planes is supported (BITPIX={bitpix}, NAXIS={naxis})", path.display());
         }
-        Ok(Self { file, path: path.to_owned(), width: w, height: h, planes: if naxis == 2 { 1 } else { planes }, pattern, black, white, data_offset })
+        Ok(Self { file, path: path.to_owned(), width: w, height: h, planes: if naxis == 2 { 1 } else { planes }, pattern, black, white, color_matrix: (ccm_seen == 0x1FF).then_some(ccm), data_offset })
     }
 
     /// Read rows `rows` of one plane.
@@ -172,7 +193,7 @@ pub fn read(path: &Path) -> Result<CfaFrame> {
         bail!("{}: not a CFA frame", path.display());
     }
     let data = r.read_rows(0, 0..r.height)?;
-    Ok(CfaFrame { width: r.width, height: r.height, data, pattern, black: r.black, white: r.white })
+    Ok(CfaFrame { width: r.width, height: r.height, data, pattern, black: r.black, white: r.white, color_matrix: r.color_matrix })
 }
 
 pub fn read_rgb(path: &Path) -> Result<RgbImage> {
@@ -181,7 +202,7 @@ pub fn read_rgb(path: &Path) -> Result<RgbImage> {
         bail!("{}: not an RGB image", path.display());
     }
     let (w, h) = (r.width, r.height);
-    Ok(RgbImage { width: w, height: h, planes: [r.read_rows(0, 0..h)?, r.read_rows(1, 0..h)?, r.read_rows(2, 0..h)?] })
+    Ok(RgbImage { width: w, height: h, planes: [r.read_rows(0, 0..h)?, r.read_rows(1, 0..h)?, r.read_rows(2, 0..h)?], color_matrix: r.color_matrix })
 }
 
 #[cfg(test)]
@@ -196,6 +217,7 @@ mod tests {
         }
         f.black = [1008.0, 1008.25, 1007.5, 1008.0];
         f.white = 15892.0;
+        f.color_matrix = Some([1.5, -0.3, -0.2, -0.25, 1.6, -0.35, 0.05, -0.5, 1.45]);
         let p = std::env::temp_dir().join(format!("astrolin_rt_{}.fits", std::process::id()));
         write(&p, &f).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().len() % BLOCK as u64, 0);
@@ -205,11 +227,13 @@ mod tests {
         assert_eq!(g.data, f.data);
         assert_eq!(g.black, f.black);
         assert_eq!(g.white, f.white);
+        assert_eq!(g.color_matrix, f.color_matrix);
     }
 
     #[test]
     fn rgb_roundtrip_and_partial_rows() {
         let mut img = RgbImage::new(4, 6);
+        img.color_matrix = Some([1.5, -0.3, -0.2, -0.25, 1.6, -0.35, 0.05, -0.5, 1.45]);
         for (c, p) in img.planes.iter_mut().enumerate() {
             p.iter_mut().enumerate().for_each(|(i, v)| *v = (c * 100 + i) as f32);
         }
@@ -217,6 +241,7 @@ mod tests {
         write_rgb(&p, &img).unwrap();
         let back = read_rgb(&p).unwrap();
         assert_eq!(back.planes, img.planes);
+        assert_eq!(back.color_matrix, img.color_matrix);
         let mut r = FitsReader::open(&p).unwrap();
         assert_eq!(r.read_rows(2, 2..4).unwrap(), img.planes[2][8..16]);
         std::fs::remove_file(&p).ok();
