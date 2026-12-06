@@ -16,6 +16,9 @@ astrolin stats cal/*_cal.fits
 astrolin analyze  cal/*_cal.fits
 astrolin register -o registration.csv cal/*_cal.fits
 astrolin stack    -o stacked.fits registration.csv
+
+astrolin background -o flat.fits stacked.fits
+astrolin stretch    -o final.tif flat.fits      # or final.exr
 ```
 
 ### Calibration (Milestone 1)
@@ -67,6 +70,23 @@ RGB FITS (three planes, linear) on the reference frame's pixel grid. No demosaic
 Twelve Z8-sized frames stack in about 9 s (`bayer`) or 25 s (`interp`) on 4 cores, peaking near 1.5 GB with a 1 GB budget
 (the output image itself and the per-frame statistics pass come on top of the budget).
 
+### Background, stretch and hand-off (Milestone 4)
+
+- **`background`** fits a polynomial surface (`--degree`, default 2) to each channel's sky and subtracts it in linear
+  space, leaving the sky at zero. The image is sampled on a grid of box medians; boxes that come out brighter than the fit
+  (stars, nebulosity) are dropped and the fit repeated. Use `--degree 1` when nebulosity fills much of the frame.
+- **`stretch`** applies the curve to luminance and scales all three channels by the same factor, so colour ratios are
+  preserved. A pixel that would clip is dimmed as a whole instead, so bright stars keep their colour rather than turning white.
+  - `--curve arcsinh` (default) or `--curve ghs` with `--ghs-b` (generalised hyperbolic family centred on the sky level;
+    no highlight/shadow protection points).
+  - The strength is solved so the sky lands at `--target-background` (default 0.12), or set it with `--strength`.
+  - `--wb stars` (default) makes the typical star neutral; `--wb none` or `--wb R,G,B` override it.
+- **Output** by extension: `.tif` (16-bit RGB), `.exr` (32-bit float) or `.fits`. Values are display-referred 0..1 with no
+  further transfer curve applied; in DaVinci Resolve treat the file as already gamma-encoded (e.g. sRGB / Rec.709 input).
+
+Colours are in the camera's native RGB: only white balance is applied, with no camera-to-sRGB matrix, so saturation is
+lower than a fully colour-managed result. There is no photometric colour calibration against a star catalogue.
+
 ## Roadmap
 
 | | Scope | Status |
@@ -74,12 +94,12 @@ Twelve Z8-sized frames stack in about 9 s (`bayer`) or 25 s (`interp`) on 4 core
 | M1 | Raw CFA loading, bias/dark/flat calibration without zero-clamping | Done; not yet verified on real NEFs |
 | M2 | Star detection, FWHM / eccentricity frame grading and weights, triangle-invariant registration | Done; not yet verified on real frames |
 | M3 | Chunked Winsorized sigma-clipping stack with Bayer drizzle | Done; not yet verified on real frames. GPU not started |
-| M4 | Background surface subtraction, colour-preserving Arcsinh / GHS stretch, 16-bit TIFF / OpenEXR export | |
+| M4 | Background surface subtraction, colour-preserving Arcsinh / GHS stretch, 16-bit TIFF / OpenEXR export | Done; not yet verified on real frames. Polynomial only, no RBF |
 
 Ground truth: run the same frames through Siril → GraXpert → StarNet++ and compare against this engine stage by stage.
 
 ## Development
 
 ```sh
-cargo test    # synthetic sensor data and star fields check calibration, detection, grading, registration, stacking and the CLI
+cargo test    # synthetic sensor data and star fields check every stage and the CLI end to end
 ```

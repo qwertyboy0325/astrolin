@@ -2,7 +2,7 @@
 //! without real data: `cargo run --release --example synth_stars -- OUT_DIR [WIDTH HEIGHT COUNT]`
 
 use astrolin::fits;
-use astrolin::synth::{Shot, StarField};
+use astrolin::synth::{Rng, Shot, StarField};
 use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
@@ -12,9 +12,10 @@ fn main() -> anyhow::Result<()> {
     let (w, h, count) = (num(1, 2000), num(2, 1400), num(3, 6));
     std::fs::create_dir_all(&dir)?;
     let field = StarField::new(w, h, w * h / 3000, 1);
+    let mut rng = Rng::new(99);
     for i in 0..count {
-        let k = i as f64;
-        let mut shot = Shot { dx: 6.4 * k, dy: -3.9 * k, rot_deg: 0.03 * k, seed: i as u64, ..Shot::default() };
+        // Random dither of a few tens of pixels, plus slow field rotation.
+        let mut shot = Shot { dx: 60.0 * (rng.uniform() - 0.5), dy: 60.0 * (rng.uniform() - 0.5), rot_deg: 0.03 * i as f64, seed: i as u64, ..Shot::default() };
         if i == 2 {
             (shot.sigma_major, shot.trail_deg) = (5.0, 25.0); // one trailed frame
         }

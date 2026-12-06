@@ -3,7 +3,9 @@ use astrolin::detect::{detect, DetectParams, Detection};
 use astrolin::quality::{grade, FrameQuality, GradeParams, Verdict};
 use astrolin::register::{register, Model, Registration};
 use astrolin::stack::{stack, Method, StackInput, StackParams};
-use astrolin::{calib, fits, regfile, stats, CfaFrame};
+use astrolin::background::{self, BackgroundParams};
+use astrolin::stretch::{stretch, Curve, Strength, StretchParams, WhiteBalance};
+use astrolin::{calib, export, fits, regfile, stats, CfaFrame};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -105,6 +107,50 @@ enum Cmd {
         /// The CSV written by `register`
         registration: PathBuf,
     },
+    /// Fit and subtract the light-pollution background of a stacked image, in linear space
+    Background {
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Polynomial degree of the background surface (1 = plane); keep it low for large nebulae
+        #[arg(long, default_value_t = 2)]
+        degree: usize,
+        /// Sample boxes along the longer side
+        #[arg(long, default_value_t = 24)]
+        grid: usize,
+        /// Drop samples this many sigmas brighter than the fit (stars, nebulosity)
+        #[arg(long, default_value_t = 2.5)]
+        sigma: f32,
+        input: PathBuf,
+    },
+    /// Colour-preserving stretch of a linear image; writes 16-bit TIFF, float EXR or FITS by extension
+    Stretch {
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value_t = CurveArg::Arcsinh)]
+        curve: CurveArg,
+        /// Local intensity `b` of the GHS curve
+        #[arg(long, default_value_t = 1.0, allow_negative_numbers = true)]
+        ghs_b: f64,
+        /// Stretch strength; if omitted it is solved from --target-background
+        #[arg(long)]
+        strength: Option<f64>,
+        /// Output level (0..0.5) for the sky background when the strength is automatic
+        #[arg(long, default_value_t = 0.12)]
+        target_background: f64,
+        /// White balance: `stars`, `none`, or three multipliers `R,G,B`
+        #[arg(long, default_value = "stars")]
+        wb: String,
+        /// Black point, in sigmas below the sky background
+        #[arg(long, default_value_t = 2.8)]
+        black_sigma: f32,
+        input: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CurveArg {
+    Arcsinh,
+    Ghs,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -317,6 +363,47 @@ fn main() -> Result<()> {
             if report.holes.iter().any(|&h| h > 0.05) {
                 eprintln!("note: many pixels never saw every colour; the frames are barely dithered. Consider --method interp");
             }
+        }
+        Cmd::Background { output, degree, grid, sigma, input } => {
+            let mut img = fits::read_rgb(&input)?;
+            let surfaces = background::remove(&mut img, &BackgroundParams { degree, grid, sigma })?;
+            fits::write_rgb(&output, &img)?;
+            println!("{}", output.display());
+            println!("  channel  sky samples  background (corners TL TR BL BR, centre)");
+            let (w, h) = (img.width, img.height);
+            for (s, name) in surfaces.iter().zip(["R", "G", "B"]) {
+                let at = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 2, h / 2)].map(|(x, y)| format!("{:.1}", s.at(x, y)));
+                println!("  {name}        {:>4}/{:<4}   {}", s.samples_used, s.samples_total, at.join("  "));
+            }
+        }
+        Cmd::Stretch { output, curve, ghs_b, strength, target_background, wb, black_sigma, input } => {
+            let white_balance = match wb.as_str() {
+                "stars" => WhiteBalance::Stars,
+                "none" => WhiteBalance::None,
+                other => {
+                    let m: Vec<f32> = other.split(',').map(|v| v.trim().parse()).collect::<Result<_, _>>().with_context(|| format!("bad --wb value {other:?}"))?;
+                    let [r, g, b] = m[..] else { bail!("--wb needs `stars`, `none` or three numbers R,G,B") };
+                    WhiteBalance::Manual([r, g, b])
+                }
+            };
+            let params = StretchParams {
+                curve: match curve {
+                    CurveArg::Arcsinh => Curve::Arcsinh,
+                    CurveArg::Ghs => Curve::Ghs { b: ghs_b },
+                },
+                strength: strength.map_or(Strength::Auto { target_background }, Strength::Manual),
+                white_balance,
+                black_sigma,
+            };
+            let mut img = fits::read_rgb(&input)?;
+            let rep = stretch(&mut img, &params)?;
+            export::write(&output, &img)?;
+            println!("{}  ({}x{})", output.display(), img.width, img.height);
+            println!("  sky level R,G,B:   {:.2}, {:.2}, {:.2}", rep.sky[0], rep.sky[1], rep.sky[2]);
+            println!("  white balance:     {:.3}, {:.3}, {:.3}", rep.white_balance[0], rep.white_balance[1], rep.white_balance[2]);
+            println!("  white point:       {:.1}", rep.white);
+            println!("  strength:          {:.4}", rep.strength);
+            println!("  sky background:    {:.5} -> {:.3}", rep.background_in, rep.background_out);
         }
         Cmd::Stats { stride, files } => {
             for p in &files {

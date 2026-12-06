@@ -47,7 +47,7 @@ fn full_calibration_pipeline() {
 }
 
 #[test]
-fn register_then_stack() {
+fn register_stack_and_finish() {
     let dir = std::env::temp_dir().join(format!("astrolin_reg_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let field = StarField::new(800, 600, 150, 51);
@@ -98,5 +98,18 @@ fn register_then_stack() {
     let s = field.stars.iter().filter(|s| field.is_interior(s.0, s.1, 40.0)).max_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
     let g = img.planes[1][s.1.round() as usize * 800 + s.0.round() as usize];
     assert!(g - 100.0 > 0.6 * (s.2 / (std::f64::consts::TAU * 4.0)) as f32, "star missing from the stack: {g}");
+
+    // Finish the pipeline: background removal, then stretch to TIFF and EXR.
+    let flat = dir.join("flat.fits");
+    run(&["background", "-o", flat.to_str().unwrap(), out.to_str().unwrap()]);
+    let lin = fits::read_rgb(&flat).unwrap();
+    assert!(stats::median(&mut lin.planes[1].clone()).abs() < 1.0);
+    let tif = dir.join("final.tif");
+    let stdout = run(&["stretch", "-o", tif.to_str().unwrap(), flat.to_str().unwrap()]);
+    assert!(stdout.contains("-> 0.120"), "{stdout}");
+    assert_eq!(std::fs::metadata(&tif).unwrap().len(), 8 + 800 * 600 * 6 + 14 + 2 + 13 * 12 + 4);
+    let exr = dir.join("final.exr");
+    run(&["stretch", "-o", exr.to_str().unwrap(), "--curve", "ghs", "--ghs-b", "-0.5", "--wb", "1.2,1,1.5", flat.to_str().unwrap()]);
+    assert!(std::fs::metadata(&exr).unwrap().len() > 1000);
     std::fs::remove_dir_all(&dir).ok();
 }
