@@ -1,0 +1,10 @@
+[package]
+name = "astrolin"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+rawler = "0.8.0"
+rayon = "1.12.0"
