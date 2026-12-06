@@ -1,6 +1,6 @@
-//! astrolin — 全程 32-bit float scene-linear 的深空影像引擎。
+//! astrolin - a deep-sky imaging engine that stays 32-bit float scene-linear end to end.
 //!
-//! Milestone 1：Raw CFA 直讀與不截斷負值的物理校正。
+//! Milestone 1: direct raw CFA loading and physical calibration without zero-clamping.
 
 pub mod calib;
 pub mod fits;

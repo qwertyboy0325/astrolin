@@ -1,14 +1,14 @@
-//! 驗收用統計：背景雜訊是否對稱、負值是否保留、暗角是否消除。
+//! Acceptance statistics: is the background noise symmetric, are negatives preserved, is vignetting gone.
 
 use crate::CfaFrame;
 use rayon::prelude::*;
 
-/// 中位數（會重排輸入）。空輸入回傳 NaN。
+/// Median (reorders the input). Returns NaN for empty input.
 pub fn median(v: &mut [f32]) -> f32 {
     percentile(v, 0.5)
 }
 
-/// 第 `q` 分位數（0..=1，會重排輸入）。
+/// The `q` quantile (0..=1, reorders the input).
 pub fn percentile(v: &mut [f32], q: f64) -> f32 {
     if v.is_empty() {
         return f32::NAN;
@@ -17,7 +17,7 @@ pub fn percentile(v: &mut [f32], q: f64) -> f32 {
     *v.select_nth_unstable_by(k, f32::total_cmp).1
 }
 
-/// 四個 CFA 位置各自的中位數。
+/// Median of each of the four CFA sites.
 pub fn site_medians(f: &CfaFrame, stride: usize) -> [f32; 4] {
     let m: Vec<f32> = (0..4usize).into_par_iter().map(|s| median(&mut f.site_samples(s, stride))).collect();
     [m[0], m[1], m[2], m[3]]
@@ -31,15 +31,15 @@ pub struct SiteStats {
     pub min: f32,
     pub max: f32,
     pub median: f32,
-    /// 1.4826 × MAD，對星點不敏感的雜訊估計。
+    /// 1.4826 x MAD: a noise estimate that is insensitive to stars.
     pub sigma_mad: f32,
-    /// 中位數 − P15.87。純高斯時等於 σ。
+    /// Median - P15.87. Equals sigma for pure Gaussian noise.
     pub sigma_lo: f32,
-    /// P84.13 − 中位數。純高斯時等於 σ；星點與訊號會把它拉大。
+    /// P84.13 - median. Equals sigma for pure Gaussian noise; stars and signal inflate it.
     pub sigma_hi: f32,
-    /// 小於 0 的像素比例。扣完偏壓、背景為 0 的影格應接近 0.5。
+    /// Fraction of pixels below 0. Close to 0.5 for a bias-subtracted frame with zero background.
     pub neg_frac: f32,
-    /// 四角區塊中位數 ÷ 中央區塊中位數。均勻背景下，平場校正後應接近 1。
+    /// Median of the four corner blocks / median of the centre block. Close to 1 after flat-fielding a uniform background.
     pub corner_ratio: f32,
 }
 

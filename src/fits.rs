@@ -1,6 +1,6 @@
-//! 最小的 32-bit float FITS 讀寫（單一 HDU、2 軸）。
+//! Minimal 32-bit float FITS reader/writer (single HDU, 2 axes).
 //!
-//! 列順序為 top-down（寫入 `ROWORDER`），並附 `BAYERPAT`，Siril 可直接開啟比對。
+//! Rows are stored top-down (declared via `ROWORDER`) with a `BAYERPAT` card, so Siril can open the files for comparison.
 
 use crate::CfaFrame;
 use anyhow::{bail, Context, Result};
@@ -34,7 +34,7 @@ pub fn write(path: &Path, f: &CfaFrame) -> Result<()> {
         h.push(' ');
     }
 
-    let file = File::create(path).with_context(|| format!("無法建立 {}", path.display()))?;
+    let file = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
     let mut w = BufWriter::with_capacity(1 << 20, file);
     w.write_all(h.as_bytes())?;
     for v in &f.data {
@@ -47,7 +47,7 @@ pub fn write(path: &Path, f: &CfaFrame) -> Result<()> {
 }
 
 pub fn read(path: &Path) -> Result<CfaFrame> {
-    let file = File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut r = BufReader::with_capacity(1 << 20, file);
     let (mut bitpix, mut naxis, mut w, mut h) = (0i64, 0usize, 0usize, 0usize);
     let mut pattern = None;
@@ -55,7 +55,7 @@ pub fn read(path: &Path) -> Result<CfaFrame> {
     let mut white = 0f32;
     let mut block = [0u8; BLOCK];
     'header: loop {
-        r.read_exact(&mut block).with_context(|| format!("{}: FITS 標頭不完整", path.display()))?;
+        r.read_exact(&mut block).with_context(|| format!("{}: truncated FITS header", path.display()))?;
         for c in block.chunks(80) {
             let line = String::from_utf8_lossy(c);
             let key = line[..8].trim();
@@ -74,7 +74,7 @@ pub fn read(path: &Path) -> Result<CfaFrame> {
                 "NAXIS2" => h = val.parse()?,
                 "BAYERPAT" => pattern = Some(CfaFrame::pattern_from_name(val)?),
                 "ROWORDER" if val != "TOP-DOWN" => {
-                    bail!("{}: 只支援 ROWORDER=TOP-DOWN", path.display())
+                    bail!("{}: only ROWORDER=TOP-DOWN is supported", path.display())
                 }
                 "WHTLVL" => white = val.parse()?,
                 k if k.starts_with("BLKLVL") => {
@@ -89,11 +89,11 @@ pub fn read(path: &Path) -> Result<CfaFrame> {
         }
     }
     if bitpix != -32 || naxis != 2 {
-        bail!("{}: 只支援 2 軸 32-bit float FITS（BITPIX={bitpix}, NAXIS={naxis}）", path.display());
+        bail!("{}: only 2-axis 32-bit float FITS is supported (BITPIX={bitpix}, NAXIS={naxis})", path.display());
     }
-    let Some(pattern) = pattern else { bail!("{}: 缺少 BAYERPAT", path.display()) };
+    let Some(pattern) = pattern else { bail!("{}: missing BAYERPAT", path.display()) };
     let mut bytes = vec![0u8; w * h * 4];
-    r.read_exact(&mut bytes).with_context(|| format!("{}: 像素資料不完整", path.display()))?;
+    r.read_exact(&mut bytes).with_context(|| format!("{}: truncated pixel data", path.display()))?;
     let data = bytes.chunks_exact(4).map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]])).collect();
     Ok(CfaFrame { width: w, height: h, data, pattern, black, white })
 }

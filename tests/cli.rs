@@ -1,4 +1,4 @@
-//! 端到端：合成 FITS → master-bias → master-flat → calibrate，全部走 CLI。
+//! End to end through the CLI: synthetic FITS -> master-bias -> master-flat -> calibrate.
 
 use astrolin::{fits, stats, synth::Scene};
 use std::path::PathBuf;
@@ -6,7 +6,7 @@ use std::process::Command;
 
 fn run(args: &[&str]) {
     let out = Command::new(env!("CARGO_BIN_EXE_astrolin")).args(args).output().unwrap();
-    assert!(out.status.success(), "astrolin {args:?} 失敗:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "astrolin {args:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

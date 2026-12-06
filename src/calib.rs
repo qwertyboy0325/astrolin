@@ -1,16 +1,16 @@
-//! 線性物理校正：扣黑位／偏壓／暗場、除以正規化平場。全程 f32，**不做 0 截斷**。
+//! Linear physical calibration: subtract black level / bias / dark, divide by the normalised flat. f32 throughout, **never clamped at zero**.
 
 use crate::{stats, CfaFrame};
 use anyhow::{bail, Result};
 use rayon::prelude::*;
 
-/// 平場低於此值的像素視為無效（壞點、遮蔽），除法時以此為下限避免爆值。
+/// Flat pixels below this are treated as invalid (dead or masked); used as a floor so the division cannot blow up.
 const FLAT_FLOOR: f32 = 0.05;
-/// 估計中位數時的抽樣間隔（每個 CFA 位置每 4 個取 1 個，兩軸皆然）。
+/// Subsampling stride for median estimates (every 4th sample of each CFA site, on both axes).
 const MEDIAN_STRIDE: usize = 4;
 
-/// 扣除基底：有 master（bias 或 dark）就逐像素相減，否則扣 metadata 的黑位。
-/// 結果可為負值。
+/// Subtract the pedestal: per-pixel master (bias or dark) if given, otherwise the metadata black level.
+/// The result may be negative.
 pub fn subtract_pedestal(f: &mut CfaFrame, master: Option<&CfaFrame>) -> Result<()> {
     match master {
         Some(m) => {
@@ -33,14 +33,14 @@ pub fn subtract_pedestal(f: &mut CfaFrame, master: Option<&CfaFrame>) -> Result<
     Ok(())
 }
 
-/// 除以正規化平場（各 CFA 位置中位數為 1）。
+/// Divide by a normalised flat (median 1 at each CFA site).
 pub fn divide_flat(f: &mut CfaFrame, flat: &CfaFrame) -> Result<()> {
     f.check_compatible(flat, "master flat")?;
     f.data.par_iter_mut().zip(flat.data.par_iter()).for_each(|(v, g)| *v /= g.max(FLAT_FLOOR));
     Ok(())
 }
 
-/// 單張 light 的完整校正：`(light − pedestal) / flat`。
+/// Full calibration of one light: `(light - pedestal) / flat`.
 pub fn calibrate(light: &mut CfaFrame, pedestal: Option<&CfaFrame>, flat: Option<&CfaFrame>) -> Result<()> {
     subtract_pedestal(light, pedestal)?;
     if let Some(flat) = flat {
@@ -49,7 +49,7 @@ pub fn calibrate(light: &mut CfaFrame, pedestal: Option<&CfaFrame>, flat: Option
     Ok(())
 }
 
-/// 串流式平均疊加：記憶體只佔一張 f64 累加器，與張數無關。
+/// Streaming mean stack: memory is a single f64 accumulator regardless of frame count.
 pub struct MeanStacker {
     sum: Vec<f64>,
     n: usize,
@@ -69,7 +69,7 @@ impl MeanStacker {
 
     pub fn add(&mut self, f: &CfaFrame) -> Result<()> {
         match &self.template {
-            Some(t) => t.check_compatible(f, "疊加影格")?,
+            Some(t) => t.check_compatible(f, "stacked frame")?,
             None => {
                 self.sum = vec![0.0; f.data.len()];
                 self.template = Some(CfaFrame { data: Vec::new(), ..f.clone() });
@@ -81,15 +81,15 @@ impl MeanStacker {
     }
 
     pub fn finish(self) -> Result<CfaFrame> {
-        let Some(mut out) = self.template else { bail!("沒有可疊加的影格") };
+        let Some(mut out) = self.template else { bail!("no frames to stack") };
         let n = self.n as f64;
         out.data = self.sum.into_par_iter().map(|s| (s / n) as f32).collect();
         Ok(out)
     }
 }
 
-/// Master bias／dark：未扣黑位的原始 ADU 直接平均（黑位基底留在 master 內，
-/// 之後與 light 相減時自然抵消）。
+/// Master bias/dark: plain mean of raw ADU with the black level left in (the pedestal
+/// cancels when the master is subtracted from a light).
 pub fn master_bias<I: IntoIterator<Item = Result<CfaFrame>>>(frames: I) -> Result<CfaFrame> {
     let mut st = MeanStacker::new();
     for f in frames {
@@ -98,8 +98,9 @@ pub fn master_bias<I: IntoIterator<Item = Result<CfaFrame>>>(frames: I) -> Resul
     st.finish()
 }
 
-/// Master flat：每張先扣基底、除以自身亮度（抵消張與張之間的曝光漂移）後平均，
-/// 最後把四個 CFA 位置各自正規化到中位數 1 —— 平場光源的顏色因此不會污染 light 的白平衡。
+/// Master flat: each frame is pedestal-subtracted and divided by its own level (cancelling
+/// exposure drift between frames) before averaging; finally each CFA site is normalised to
+/// median 1, so the colour of the flat light source cannot leak into the lights' white balance.
 pub fn master_flat<I: IntoIterator<Item = Result<CfaFrame>>>(frames: I, pedestal: Option<&CfaFrame>) -> Result<CfaFrame> {
     let mut st = MeanStacker::new();
     for f in frames {
@@ -107,7 +108,7 @@ pub fn master_flat<I: IntoIterator<Item = Result<CfaFrame>>>(frames: I, pedestal
         subtract_pedestal(&mut f, pedestal)?;
         let level = stats::site_medians(&f, MEDIAN_STRIDE).iter().sum::<f32>() / 4.0;
         if !(level > 0.0) {
-            bail!("平場亮度不是正值（{level}），請確認 bias 與曝光");
+            bail!("flat level is not positive ({level}); check the bias and exposure");
         }
         f.data.par_iter_mut().for_each(|v| *v /= level);
         st.add(&f)?;
@@ -115,7 +116,7 @@ pub fn master_flat<I: IntoIterator<Item = Result<CfaFrame>>>(frames: I, pedestal
     let mut flat = st.finish()?;
     let med = stats::site_medians(&flat, MEDIAN_STRIDE);
     if med.iter().any(|m| !(*m > 0.0)) {
-        bail!("平場某個 CFA 通道中位數不是正值: {med:?}");
+        bail!("a CFA channel of the flat has a non-positive median: {med:?}");
     }
     let w = flat.width;
     flat.data.par_chunks_mut(w).enumerate().for_each(|(r, row)| {
@@ -145,26 +146,26 @@ mod tests {
         let (bias, flat) = masters(&mut scene);
         let raw = scene.light(500.0);
 
-        // 未校正：只扣 bias，暗角明顯
+        // Uncalibrated: bias only, vignetting clearly present
         let mut uncal = raw.clone();
         calibrate(&mut uncal, Some(&bias), None).unwrap();
         for s in stats::site_stats(&uncal, 1) {
-            assert!(s.corner_ratio < 0.75, "合成資料應有暗角: {s:?}");
+            assert!(s.corner_ratio < 0.75, "synthetic data should be vignetted: {s:?}");
         }
 
         let mut cal = raw;
         calibrate(&mut cal, Some(&bias), Some(&flat)).unwrap();
         for s in stats::site_stats(&cal, 1) {
-            assert!((s.corner_ratio - 1.0).abs() < 0.02, "暗角未消除: {s:?}");
+            assert!((s.corner_ratio - 1.0).abs() < 0.02, "vignetting not removed: {s:?}");
         }
 
-        // 入塵：塵點區塊與鄰近乾淨區塊的亮度應一致
+        // Dust: the dust-spot block must match a nearby clean block
         let (dr, dc) = scene.dust_center();
         for site in 0..4 {
             let mut dust = cal.site_samples_in(site, dr - 8..dr + 8, dc - 8..dc + 8, 1);
             let mut near = cal.site_samples_in(site, dr - 8..dr + 8, dc + 40..dc + 72, 1);
             let ratio = stats::median(&mut dust) / stats::median(&mut near);
-            assert!((ratio - 1.0).abs() < 0.03, "入塵未消除 site {site}: {ratio}");
+            assert!((ratio - 1.0).abs() < 0.03, "dust not removed site {site}: {ratio}");
             let mut dust_u = uncal.site_samples_in(site, dr - 8..dr + 8, dc - 8..dc + 8, 1);
             let mut near_u = uncal.site_samples_in(site, dr - 8..dr + 8, dc + 40..dc + 72, 1);
             assert!(stats::median(&mut dust_u) / stats::median(&mut near_u) < 0.9);
@@ -175,13 +176,13 @@ mod tests {
     fn background_noise_stays_symmetric_and_unclamped() {
         let mut scene = Scene::new(512, 512, 2);
         let (bias, flat) = masters(&mut scene);
-        let mut cal = scene.light(0.0); // 全黑天空：只剩讀出雜訊
+        let mut cal = scene.light(0.0); // black sky: read noise only
         calibrate(&mut cal, Some(&bias), Some(&flat)).unwrap();
         for s in stats::site_stats(&cal, 1) {
             assert!(s.min < 0.0);
-            assert!((s.neg_frac - 0.5).abs() < 0.03, "負值被截斷或有偏差: {s:?}");
-            assert!(s.median.abs() < 0.15 * s.sigma_mad, "背景有正向偏差: {s:?}");
-            assert!((s.sigma_lo / s.sigma_hi - 1.0).abs() < 0.08, "雜訊不對稱: {s:?}");
+            assert!((s.neg_frac - 0.5).abs() < 0.03, "negatives clamped or biased: {s:?}");
+            assert!(s.median.abs() < 0.15 * s.sigma_mad, "background is biased: {s:?}");
+            assert!((s.sigma_lo / s.sigma_hi - 1.0).abs() < 0.08, "noise is asymmetric: {s:?}");
         }
     }
 
@@ -191,7 +192,7 @@ mod tests {
         let mut f = scene.light(0.0);
         subtract_pedestal(&mut f, None).unwrap();
         let mean = f.data.iter().sum::<f32>() / f.data.len() as f32;
-        assert!(mean.abs() < 2.5, "mean {mean}"); // 只剩固定圖樣偏壓的殘差
+        assert!(mean.abs() < 2.5, "mean {mean}"); // only the fixed-pattern bias residual remains
         assert_eq!(f.black, [0.0; 4]);
     }
 

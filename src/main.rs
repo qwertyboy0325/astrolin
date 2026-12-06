@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
-/// 全程 32-bit float scene-linear 的深空影像引擎
+/// Deep-sky imaging engine, 32-bit float scene-linear end to end
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -14,9 +14,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 顯示 raw / FITS 的尺寸、Bayer 排列、黑白位
+    /// Show size, Bayer pattern, black and white levels of raw / FITS files
     Info { files: Vec<PathBuf> },
-    /// 疊出 master bias（或 master dark）：原始 ADU 直接平均
+    /// Build a master bias (or master dark): plain mean of raw ADU
     #[command(alias = "master-dark")]
     MasterBias {
         #[arg(short, long)]
@@ -24,24 +24,24 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// 疊出正規化的 master flat（各 CFA 通道中位數 = 1）
+    /// Build a normalised master flat (median 1 per CFA channel)
     MasterFlat {
         #[arg(short, long)]
         output: PathBuf,
-        /// 用來扣 flat 基底的 master bias（或 flat-dark）；省略則扣 metadata 黑位
+        /// Master bias (or flat-dark) subtracted from the flats; metadata black level if omitted
         #[arg(long)]
         bias: Option<PathBuf>,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// 校正 light：(light − dark|bias|黑位) ÷ flat，輸出 32-bit float CFA FITS，不截斷負值
+    /// Calibrate lights: (light - dark|bias|black level) / flat, written as 32-bit float CFA FITS, negatives kept
     Calibrate {
-        /// 輸出資料夾
+        /// Output directory
         #[arg(short, long)]
         output: PathBuf,
         #[arg(long, conflicts_with = "dark")]
         bias: Option<PathBuf>,
-        /// 與 light 同曝光／ISO／溫度的 master dark（已內含 bias）
+        /// Master dark matching the lights' exposure / ISO / temperature (already contains the bias)
         #[arg(long)]
         dark: Option<PathBuf>,
         #[arg(long)]
@@ -49,9 +49,9 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// 各 CFA 通道的背景統計：雜訊對稱性、負值比例、四角／中央亮度比
+    /// Per-CFA-channel background statistics: noise symmetry, negative fraction, corner/centre ratio
     Stats {
-        /// 抽樣間隔（1 = 全部像素）
+        /// Subsampling stride (1 = every pixel)
         #[arg(long, default_value_t = 1)]
         stride: usize,
         #[arg(required = true)]
@@ -72,7 +72,7 @@ fn loader(files: &[PathBuf]) -> impl Iterator<Item = Result<CfaFrame>> + '_ {
 
 fn print_stats(path: &Path, f: &CfaFrame, stride: usize) {
     println!("{}  ({}x{} {})", path.display(), f.width, f.height, f.pattern_name());
-    println!("  site        median   σ(MAD)     σ_lo     σ_hi   neg%  corner/center        min        max");
+    println!("  site        median sig(MAD)   sig_lo   sig_hi   neg%  corner/center        min        max");
     for s in stats::site_stats(f, stride) {
         println!(
             "  {}{}     {:>10.3} {:>8.3} {:>8.3} {:>8.3} {:>6.2} {:>14.4} {:>10.2} {:>10.2}",
@@ -107,9 +107,9 @@ fn main() -> Result<()> {
             let pedestal = load_opt(&dark.or(bias))?;
             let flat = load_opt(&flat)?;
             if pedestal.is_none() {
-                eprintln!("注意：未提供 bias/dark，改扣 metadata 黑位");
+                eprintln!("note: no bias/dark given, subtracting the metadata black level");
             }
-            std::fs::create_dir_all(&output).with_context(|| format!("無法建立 {}", output.display()))?;
+            std::fs::create_dir_all(&output).with_context(|| format!("cannot create {}", output.display()))?;
             let results: Vec<Result<PathBuf>> = files
                 .par_iter()
                 .map(|p| {
@@ -124,10 +124,10 @@ fn main() -> Result<()> {
                 .collect();
             let failed: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
             for e in &failed {
-                eprintln!("錯誤: {e:#}");
+                eprintln!("error: {e:#}");
             }
             if !failed.is_empty() {
-                bail!("{} / {} 張校正失敗", failed.len(), files.len());
+                bail!("{} of {} frames failed to calibrate", failed.len(), files.len());
             }
         }
         Cmd::Stats { stride, files } => {

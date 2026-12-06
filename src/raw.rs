@@ -1,4 +1,4 @@
-//! 相機 raw（NEF 等）→ f32 CFA。純 Rust 解碼（rawler），不經去馬賽克、不縮放、不扣黑位。
+//! Camera raw (NEF etc.) -> f32 CFA. Pure-Rust decode (rawler): no demosaic, no scaling, black level left in.
 
 use crate::CfaFrame;
 use anyhow::{anyhow, bail, Context, Result};
@@ -8,19 +8,19 @@ use std::path::Path;
 pub fn load(path: &Path) -> Result<CfaFrame> {
     let img = rawler::decode_file(path)
         .map_err(|e| anyhow!("{e}"))
-        .with_context(|| format!("無法解碼 {}", path.display()))?;
+        .with_context(|| format!("cannot decode {}", path.display()))?;
     if img.cpp != 1 {
-        bail!("{}: 不是單通道 CFA（cpp={}）", path.display(), img.cpp);
+        bail!("{}: not a single-channel CFA (cpp={})", path.display(), img.cpp);
     }
     let cfa = match &img.photometric {
         RawPhotometricInterpretation::Cfa(cfg) => cfg.cfa.clone(),
-        _ => bail!("{}: 不是 CFA 影像", path.display()),
+        _ => bail!("{}: not a CFA image", path.display()),
     };
     if cfa.width != 2 || cfa.height != 2 {
-        bail!("{}: 只支援 2x2 Bayer（實際 {}）", path.display(), cfa.name);
+        bail!("{}: only 2x2 Bayer is supported (got {})", path.display(), cfa.name);
     }
 
-    // 只保留有效感光區；裁切原點若為奇數，CFA 與黑位排列要跟著位移。
+    // Keep only the active area; an odd crop origin shifts the CFA and black-level patterns.
     let (x0, y0, w, h) = match img.active_area {
         Some(a) => (a.p.x, a.p.y, a.d.w, a.d.h),
         None => (0, 0, img.width, img.height),
@@ -35,7 +35,7 @@ pub fn load(path: &Path) -> Result<CfaFrame> {
         let (r, c) = (s / 2, s % 2);
         let color = cfa.color_at(r, c);
         if color > 2 {
-            bail!("{}: 非 RGB 的 CFA 顏色", path.display());
+            bail!("{}: non-RGB CFA colour", path.display());
         }
         pattern[s] = color as u8;
         black[s] = if bl.cpp == 1 && bl.width == 2 && bl.height == 2 { levels[s] } else { levels[0] };

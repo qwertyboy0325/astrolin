@@ -1,8 +1,8 @@
-//! 合成的感測器資料（bias / flat / light），供測試與沒有實拍素材時驗證數學用。
+//! Synthetic sensor data (bias / flat / light) for tests and for checking the maths without real frames.
 
 use crate::CfaFrame;
 
-/// 可重現的小型亂數產生器（xorshift64*），避免為測試引入依賴。
+/// Small reproducible RNG (xorshift64*), to avoid pulling in a dependency for tests.
 pub struct Rng(u64);
 
 impl Rng {
@@ -23,7 +23,7 @@ impl Rng {
     }
 }
 
-/// 一顆假想的 RGGB 感測器：黑位 1008、固定圖樣偏壓、讀出雜訊、暗角與一顆入塵。
+/// An imaginary RGGB sensor: black level 1008, fixed-pattern bias, read noise, vignetting and one dust spot.
 pub struct Scene {
     pub width: usize,
     pub height: usize,
@@ -33,7 +33,7 @@ pub struct Scene {
 const BLACK: f64 = 1008.0;
 const READ_NOISE: f64 = 3.0;
 const FLAT_LEVEL: f64 = 8000.0;
-/// 依顏色（R,G,B）的相對響應：平場光源與夜空刻意不同色。
+/// Relative response per colour (R,G,B): the flat source and the sky deliberately differ in colour.
 const FLAT_COLOR: [f64; 3] = [0.6, 1.0, 0.8];
 const SKY_COLOR: [f64; 3] = [0.8, 1.0, 0.7];
 
@@ -46,7 +46,7 @@ impl Scene {
         (self.height * 3 / 10, self.width * 3 / 10)
     }
 
-    /// 光學系統的穿透率：四角掉到 0.6 的暗角 × 一顆 30% 深的塵點。
+    /// Optical throughput: vignetting falling to 0.6 in the corners x a 30%-deep dust spot.
     fn throughput(&self, r: usize, c: usize) -> f64 {
         let (y, x) = (r as f64 / self.height as f64 - 0.5, c as f64 / self.width as f64 - 0.5);
         let vignette = 1.0 - 0.8 * (x * x + y * y);
@@ -82,7 +82,7 @@ impl Scene {
         self.render(|s, r, c, color| FLAT_LEVEL * FLAT_COLOR[color] * s.throughput(r, c))
     }
 
-    /// 均勻天空背景（綠色通道 `sky` ADU）的 light。
+    /// A light with a uniform sky background (`sky` ADU in the green channel).
     pub fn light(&mut self, sky: f64) -> CfaFrame {
         self.render(move |s, r, c, color| sky * SKY_COLOR[color] * s.throughput(r, c))
     }
