@@ -1,12 +1,14 @@
 //! End to end through the CLI: synthetic FITS -> master-bias -> master-flat -> calibrate.
 
-use astrolin::{fits, stats, synth::Scene};
+use astrolin::synth::{Scene, Shot, StarField};
+use astrolin::{fits, stats};
 use std::path::PathBuf;
 use std::process::Command;
 
-fn run(args: &[&str]) {
+fn run(args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_astrolin")).args(args).output().unwrap();
     assert!(out.status.success(), "astrolin {args:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[test]
@@ -40,6 +42,46 @@ fn full_calibration_pipeline() {
         for s in stats::site_stats(&cal, 1) {
             assert!((s.corner_ratio - 1.0).abs() < 0.03, "{s:?}");
         }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn register_rejects_bad_frames_and_writes_transforms() {
+    let dir = std::env::temp_dir().join(format!("astrolin_reg_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let field = StarField::new(800, 600, 150, 51);
+    let mut shots: Vec<Shot> =
+        (0..6).map(|i| Shot { dx: 4.3 * i as f64, dy: -2.7 * i as f64, rot_deg: 0.05 * i as f64, seed: i, ..Shot::default() }).collect();
+    shots[3] = Shot { sigma_major: 5.0, sigma_minor: 2.0, trail_deg: 20.0, seed: 3, ..Shot::default() };
+    let files: Vec<String> = shots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let p = dir.join(format!("light_{i}.fits"));
+            fits::write(&p, &field.render(s)).unwrap();
+            p.to_str().unwrap().to_owned()
+        })
+        .collect();
+    let csv_path = dir.join("registration.csv");
+    let mut args = vec!["register", "-o", csv_path.to_str().unwrap(), "--reference", &files[0]];
+    args.extend(files.iter().map(String::as_str));
+    let stdout = run(&args);
+    assert!(stdout.contains("5 of 6 frames accepted"), "{stdout}");
+
+    let csv = std::fs::read_to_string(&csv_path).unwrap();
+    let rows: Vec<Vec<&str>> = csv.lines().skip(1).map(|l| l.split(',').collect()).collect();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[3][1], "false");
+    assert!(rows[3][2].contains("trailed"));
+    for i in [0, 1, 2, 4, 5] {
+        assert_eq!(rows[i][1], "true");
+        let m: Vec<f64> = rows[i][11..20].iter().map(|v| v.parse().unwrap()).collect();
+        // The frame centre must map back to where it came from in the reference.
+        let (fx, fy) = field.project(&shots[i], 400.0, 300.0);
+        let w = m[6] * fx + m[7] * fy + m[8];
+        let (x, y) = ((m[0] * fx + m[1] * fy + m[2]) / w, (m[3] * fx + m[4] * fy + m[5]) / w);
+        assert!((x - 400.0).hypot(y - 300.0) < 0.1, "frame {i}: ({x}, {y})");
     }
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -1,6 +1,9 @@
 use anyhow::{bail, Context, Result};
+use astrolin::detect::{detect, DetectParams, Detection};
+use astrolin::quality::{grade, FrameQuality, GradeParams, Verdict};
+use astrolin::register::{register, Model, Registration};
 use astrolin::{calib, fits, stats, CfaFrame};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
@@ -57,6 +60,88 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Grade frames by star count, FWHM and eccentricity; shows which would be rejected
+    Analyze {
+        #[command(flatten)]
+        grading: Grading,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Grade frames, drop the bad ones and align the rest to a reference at sub-pixel accuracy
+    Register {
+        /// CSV with per-frame quality, weight and source-to-reference transform
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Reference frame (default: the best-graded frame)
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = ModelArg::Affine)]
+        model: ModelArg,
+        #[command(flatten)]
+        grading: Grading,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModelArg {
+    Affine,
+    Homography,
+}
+
+#[derive(Args)]
+struct Grading {
+    /// Star detection threshold in background sigmas
+    #[arg(long, default_value_t = 5.0)]
+    threshold: f32,
+    /// Reject frames whose median star eccentricity exceeds this
+    #[arg(long, default_value_t = 0.6)]
+    max_ecc: f64,
+    /// Reject frames whose FWHM exceeds the set's median by more than this fraction
+    #[arg(long, default_value_t = 0.2)]
+    fwhm_margin: f64,
+    /// Reject frames with fewer stars than this fraction of the set's median
+    #[arg(long, default_value_t = 0.5)]
+    min_star_fraction: f64,
+}
+
+/// Detect stars in every file and grade the set.
+fn analyze(files: &[PathBuf], g: &Grading) -> Result<(Vec<Detection>, Vec<FrameQuality>, Vec<Verdict>)> {
+    let dp = DetectParams { threshold: g.threshold, ..DetectParams::default() };
+    let detections = files
+        .par_iter()
+        .map(|p| {
+            let d = detect(&CfaFrame::load(p)?, &dp);
+            eprintln!("{}: {} stars", p.display(), d.candidates);
+            Ok(d)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let quality: Vec<_> = detections.iter().map(FrameQuality::from_detection).collect();
+    let gp = GradeParams { max_ecc: g.max_ecc, fwhm_margin: g.fwhm_margin, min_star_fraction: g.min_star_fraction, ..GradeParams::default() };
+    let verdicts = grade(&quality, &gp);
+    Ok((detections, quality, verdicts))
+}
+
+fn print_grades(files: &[PathBuf], quality: &[FrameQuality], verdicts: &[Verdict], regs: Option<&[Option<Registration>]>) {
+    println!("  stars    FWHM    ecc      bkg   noise  weight  matched     rms  file");
+    for (i, ((p, q), v)) in files.iter().zip(quality).zip(verdicts).enumerate() {
+        let reg = match regs.and_then(|r| r[i].as_ref()) {
+            Some(r) => format!("{:>7} {:>7.3}", r.matched, r.rms),
+            None => format!("{:>7} {:>7}", "-", "-"),
+        };
+        let note = v.rejected.as_ref().map(|r| format!("  REJECTED: {r}")).unwrap_or_default();
+        println!(
+            "  {:>5} {:>7.2} {:>6.2} {:>8.1} {:>7.2} {:>7.3}  {reg}  {}{note}",
+            q.stars, q.fwhm, q.ecc, q.background, q.noise, v.weight, p.display()
+        );
+    }
+    let kept = verdicts.iter().filter(|v| v.rejected.is_none()).count();
+    println!("{kept} of {} frames accepted", files.len());
+}
+
+fn csv_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 fn load_opt(p: &Option<PathBuf>) -> Result<Option<CfaFrame>> {
@@ -129,6 +214,72 @@ fn main() -> Result<()> {
             if !failed.is_empty() {
                 bail!("{} of {} frames failed to calibrate", failed.len(), files.len());
             }
+        }
+        Cmd::Analyze { grading, files } => {
+            let (_, quality, verdicts) = analyze(&files, &grading)?;
+            print_grades(&files, &quality, &verdicts, None);
+        }
+        Cmd::Register { output, reference, model, grading, files } => {
+            let (detections, quality, mut verdicts) = analyze(&files, &grading)?;
+            let reference = match reference {
+                Some(r) => {
+                    let Some(i) = files.iter().position(|f| *f == r) else { bail!("reference {} is not among the input files", r.display()) };
+                    if let Some(why) = &verdicts[i].rejected {
+                        bail!("reference {} was rejected: {why}", r.display());
+                    }
+                    i
+                }
+                None => {
+                    let best = (0..files.len()).max_by(|&a, &b| verdicts[a].weight.total_cmp(&verdicts[b].weight));
+                    match best {
+                        Some(i) if verdicts[i].rejected.is_none() => i,
+                        _ => bail!("no usable frame to register against"),
+                    }
+                }
+            };
+            eprintln!("reference: {}", files[reference].display());
+            let model = match model {
+                ModelArg::Affine => Model::Affine,
+                ModelArg::Homography => Model::Homography,
+            };
+            let results: Vec<Option<Result<Registration>>> = (0..files.len())
+                .into_par_iter()
+                .map(|i| verdicts[i].rejected.is_none().then(|| register(&detections[reference].stars, &detections[i].stars, model)))
+                .collect();
+            let mut regs = Vec::new();
+            for (i, r) in results.into_iter().enumerate() {
+                regs.push(match r {
+                    Some(Ok(reg)) => Some(reg),
+                    Some(Err(e)) => {
+                        verdicts[i] = Verdict { rejected: Some(format!("registration failed: {e}")), weight: 0.0 };
+                        None
+                    }
+                    None => None,
+                });
+            }
+            print_grades(&files, &quality, &verdicts, Some(&regs));
+
+            let mut csv = String::from("file,accepted,reason,weight,stars,fwhm,ecc,background,noise,matched,rms,m0,m1,m2,m3,m4,m5,m6,m7,m8\n");
+            for (i, p) in files.iter().enumerate() {
+                let (q, v) = (&quality[i], &verdicts[i]);
+                csv += &format!(
+                    "{},{},{},{:.4},{},{:.3},{:.3},{:.3},{:.3}",
+                    csv_quote(&p.display().to_string()), v.rejected.is_none(), csv_quote(v.rejected.as_deref().unwrap_or("")),
+                    v.weight, q.stars, q.fwhm, q.ecc, q.background, q.noise
+                );
+                match &regs[i] {
+                    Some(r) => {
+                        csv += &format!(",{},{:.4}", r.matched, r.rms);
+                        for m in r.transform.0 {
+                            csv += &format!(",{m:e}");
+                        }
+                    }
+                    None => csv += &",".repeat(11),
+                }
+                csv.push('\n');
+            }
+            std::fs::write(&output, csv).with_context(|| format!("cannot write {}", output.display()))?;
+            eprintln!("wrote {}", output.display());
         }
         Cmd::Stats { stride, files } => {
             for p in &files {

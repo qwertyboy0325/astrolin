@@ -87,3 +87,86 @@ impl Scene {
         self.render(move |s, r, c, color| sky * SKY_COLOR[color] * s.throughput(r, c))
     }
 }
+
+/// A fixed set of stars in reference coordinates, rendered under different shots.
+pub struct StarField {
+    pub width: usize,
+    pub height: usize,
+    /// (x, y, flux) in reference full-resolution pixels.
+    pub stars: Vec<(f64, f64, f64)>,
+}
+
+/// How one exposure of a [`StarField`] differs from the reference.
+#[derive(Clone, Debug)]
+pub struct Shot {
+    /// Frame position = rotate(reference position about the image centre) + (dx, dy).
+    pub dx: f64,
+    pub dy: f64,
+    pub rot_deg: f64,
+    /// PSF Gaussian sigmas along and across `trail_deg`, in pixels.
+    pub sigma_major: f64,
+    pub sigma_minor: f64,
+    pub trail_deg: f64,
+    /// Multiplier on star flux (clouds, fog).
+    pub transparency: f64,
+    pub sky: f64,
+    pub seed: u64,
+}
+
+impl Default for Shot {
+    fn default() -> Self {
+        Self { dx: 0.0, dy: 0.0, rot_deg: 0.0, sigma_major: 2.0, sigma_minor: 2.0, trail_deg: 0.0, transparency: 1.0, sky: 100.0, seed: 1 }
+    }
+}
+
+impl StarField {
+    pub fn new(width: usize, height: usize, n: usize, seed: u64) -> Self {
+        let mut rng = Rng::new(seed);
+        let stars = (0..n)
+            .map(|_| {
+                let (x, y) = (rng.uniform() * width as f64, rng.uniform() * height as f64);
+                // Power-law brightness distribution, like a real field.
+                (x, y, (3000.0 / rng.uniform().max(0.012)).min(250_000.0))
+            })
+            .collect();
+        Self { width, height, stars }
+    }
+
+    pub fn is_interior(&self, x: f64, y: f64, margin: f64) -> bool {
+        x > margin && y > margin && x < self.width as f64 - margin && y < self.height as f64 - margin
+    }
+
+    /// Where a reference position lands in the frame taken with `shot`.
+    pub fn project(&self, shot: &Shot, x: f64, y: f64) -> (f64, f64) {
+        let (cx, cy) = (self.width as f64 / 2.0, self.height as f64 / 2.0);
+        let (s, c) = shot.rot_deg.to_radians().sin_cos();
+        (c * (x - cx) - s * (y - cy) + cx + shot.dx, s * (x - cx) + c * (y - cy) + cy + shot.dy)
+    }
+
+    /// A calibrated-looking RGGB frame: zero pedestal, flat sky, neutral-colour stars.
+    pub fn render(&self, shot: &Shot) -> CfaFrame {
+        let (w, h) = (self.width, self.height);
+        let mut signal = vec![shot.sky; w * h];
+        let (ts, tc) = shot.trail_deg.to_radians().sin_cos();
+        let (sa, sb) = (shot.sigma_major, shot.sigma_minor);
+        let reach = (5.0 * sa.max(sb)).ceil() as i64 + 1;
+        for &(x, y, flux) in &self.stars {
+            let (px, py) = self.project(shot, x, y);
+            let amp = shot.transparency * flux / (std::f64::consts::TAU * sa * sb);
+            for r in (py.round() as i64 - reach).max(0)..=(py.round() as i64 + reach).min(h as i64 - 1) {
+                for c in (px.round() as i64 - reach).max(0)..=(px.round() as i64 + reach).min(w as i64 - 1) {
+                    let (dx, dy) = (c as f64 - px, r as f64 - py);
+                    let (u, v) = (tc * dx + ts * dy, -ts * dx + tc * dy);
+                    signal[r as usize * w + c as usize] += amp * (-0.5 * ((u / sa).powi(2) + (v / sb).powi(2))).exp();
+                }
+            }
+        }
+        let mut rng = Rng::new(shot.seed.wrapping_add(0xA57));
+        let mut f = CfaFrame::new(w, h, [0, 1, 1, 2]);
+        f.white = 15892.0 - BLACK as f32;
+        for (v, s) in f.data.iter_mut().zip(&signal) {
+            *v = (s + (s + READ_NOISE * READ_NOISE).sqrt() * rng.gauss()) as f32;
+        }
+        f
+    }
+}

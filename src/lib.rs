@@ -3,9 +3,12 @@
 //! Milestone 1: direct raw CFA loading and physical calibration without zero-clamping.
 
 pub mod calib;
+pub mod detect;
 pub mod fits;
 pub mod frame;
+pub mod quality;
 pub mod raw;
+pub mod register;
 pub mod stats;
 pub mod synth;
 
