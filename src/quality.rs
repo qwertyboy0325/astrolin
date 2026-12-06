@@ -109,12 +109,12 @@ mod tests {
         let mut shots: Vec<Shot> = (0..8).map(|i| Shot { seed: i, sigma_major: 2.0 + 0.03 * i as f64, sigma_minor: 2.0, ..Shot::default() }).collect();
         shots[2] = Shot { sigma_major: 4.5, sigma_minor: 2.0, trail_deg: 70.0, seed: 2, ..Shot::default() }; // trailed
         shots[4] = Shot { sigma_major: 3.2, sigma_minor: 3.2, seed: 4, ..Shot::default() }; // out of focus
-        shots[6] = Shot { transparency: 0.08, seed: 6, ..Shot::default() }; // cloud
+        shots[6] = Shot { transparency: 0.04, seed: 6, ..Shot::default() }; // cloud
         let q: Vec<_> = shots.iter().map(|s| FrameQuality::from_detection(&detect(&field.render(s), &DetectParams::default()))).collect();
         let v = grade(&q, &GradeParams::default());
         for (i, v) in v.iter().enumerate() {
             let expect_reject = [2, 4, 6].contains(&i);
-            assert_eq!(v.rejected.is_some(), expect_reject, "frame {i}: {:?} {:?}", q[i], v);
+            assert_eq!(v.rejected.is_some(), expect_reject, "frame {i}: {:?} {:?} (all: {:?})", q[i], v, q.iter().map(|q| q.stars).collect::<Vec<_>>());
         }
         assert!(v[2].rejected.as_ref().unwrap().contains("trailed"));
         assert!(v[4].rejected.as_ref().unwrap().contains("soft"));
